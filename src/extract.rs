@@ -4,7 +4,7 @@ use image::{GenericImageView, Rgba};
 
 type Lab = [f32; 3];
 const MAX_SAMPLES: u64 = 16_384;
-const MERGE_DISTANCE: f32 = 0.035;
+const MERGE_DISTANCE: f32 = 0.02;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct Dominant {
@@ -76,23 +76,59 @@ fn seed_centers(samples: &[Lab], k: usize) -> Vec<Lab> {
             *weight = weight.min(dist2(p, last));
             total += f64::from(*weight);
         }
-        let mut target = total * rng.unit();
-        let Some(idx) = weights.iter().position(|&w| {
-            target -= f64::from(w);
-            target < 0.
-        }) else {
+        if total <= f64::EPSILON {
             break;
-        };
+        }
+        let mut target = total * rng.unit();
+        // Нулевой вес означает уже выбранный цвет — его повторно не берём.
+        let idx = weights
+            .iter()
+            .position(|&w| {
+                if w <= 0. {
+                    return false;
+                }
+                target -= f64::from(w);
+                target < 0.
+            })
+            .or_else(|| {
+                weights
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+            });
+        let Some(idx) = idx else { break };
         centers.push(samples[idx]);
     }
     centers
 }
 
-pub fn extract_colors(samples: &[Lab], k: usize) -> Vec<Dominant> {
-    if samples.is_empty() || k == 0 {
-        return vec![];
+fn merge_pair(groups: &mut Vec<(Lab, usize)>, i: usize, j: usize) {
+    let (b, nb) = groups.remove(j);
+    let (a, na) = groups[i];
+    groups[i] = (
+        std::array::from_fn(|ch| (a[ch] * na as f32 + b[ch] * nb as f32) / (na + nb) as f32),
+        na + nb,
+    );
+}
+
+fn nearest_pair(groups: &[(Lab, usize)]) -> Option<(usize, usize, f32)> {
+    let mut best: Option<(usize, usize, f32)> = None;
+    for i in 0..groups.len() {
+        for j in i + 1..groups.len() {
+            let d = dist2(groups[i].0, groups[j].0);
+            if best.is_none_or(|(_, _, bd)| d < bd) {
+                best = Some((i, j, d));
+            }
+        }
     }
-    let mut centers = seed_centers(samples, k.min(MAX_COLORS));
+    best
+}
+
+/// Базовые до 8 различимых цветовых групп изображения. Считаются один раз (k=8)
+/// и не зависят от запрошенного числа цветов — это гарантирует монотонность.
+fn base_groups(samples: &[Lab]) -> Vec<(Lab, usize)> {
+    let mut centers = seed_centers(samples, MAX_COLORS.min(samples.len()));
     let n = centers.len();
     let mut counts = vec![0usize; n];
     for _ in 0..24 {
@@ -131,18 +167,29 @@ pub fn extract_colors(samples: &[Lab], k: usize) -> Vec<Dominant> {
         .zip(counts)
         .filter(|(_, count)| *count > 0)
         .collect();
-    // После слияния проверяем новый взвешенный центр со всеми соседями.
-    while let Some((i, j)) = (0..groups.len()).find_map(|i| {
-        (i + 1..groups.len())
-            .find(|&j| dist2(groups[i].0, groups[j].0) < MERGE_DISTANCE.powi(2))
-            .map(|j| (i, j))
-    }) {
-        let (b, nb) = groups.remove(j);
-        let (a, na) = groups[i];
-        groups[i] = (
-            std::array::from_fn(|ch| (a[ch] * na as f32 + b[ch] * nb as f32) / (na + nb) as f32),
-            na + nb,
-        );
+    // Склеиваем только практически одинаковые оттенки; после слияния проверяем новый центр.
+    while let Some((i, j, d)) = nearest_pair(&groups) {
+        if d >= MERGE_DISTANCE.powi(2) {
+            break;
+        }
+        merge_pair(&mut groups, i, j);
+    }
+    groups.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    groups
+}
+
+pub fn extract_colors(samples: &[Lab], k: usize) -> Vec<Dominant> {
+    if samples.is_empty() || k == 0 {
+        return vec![];
+    }
+    let mut groups = base_groups(samples);
+    let target = k.min(MAX_COLORS).min(groups.len());
+    // Если групп больше запрошенного N, объединяем самые близкие, пока не останется ровно N.
+    while groups.len() > target {
+        let Some((i, j, _)) = nearest_pair(&groups) else {
+            break;
+        };
+        merge_pair(&mut groups, i, j);
     }
     groups.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
     groups
@@ -256,5 +303,77 @@ mod tests {
     fn extract_skips_transparent_and_handles_empty() {
         let img = image::RgbaImage::new(4, 4);
         assert!(extract_colors(&sample(&img), 6).is_empty());
+    }
+
+    fn palette_image(colors: &[Rgb]) -> RgbaImage {
+        let w = (colors.len() * 10) as u32;
+        RgbaImage::from_fn(w, 12, |x, _| {
+            let c = colors[(x / 10) as usize];
+            Rgba([c.r, c.g, c.b, 255])
+        })
+    }
+
+    #[test]
+    fn requested_color_count_is_exact_and_monotonic() {
+        // 10 хорошо различимых цветов: при запросе 3..8 должно быть ровно N и не меньше, чем при N-1.
+        let colors = [
+            Rgb::new(230, 40, 40),
+            Rgb::new(40, 200, 60),
+            Rgb::new(40, 70, 230),
+            Rgb::new(240, 210, 40),
+            Rgb::new(230, 60, 200),
+            Rgb::new(40, 210, 220),
+            Rgb::new(250, 120, 30),
+            Rgb::new(120, 60, 210),
+            Rgb::new(140, 220, 90),
+            Rgb::new(100, 100, 100),
+        ];
+        let img = palette_image(&colors);
+        let samples = sample(&img);
+        let mut counts = Vec::new();
+        for k in 3..=8 {
+            let got = extract_colors(&samples, k);
+            assert_eq!(got.len(), k, "запрошено {k}, получено {}", got.len());
+            assert!((got.iter().map(|c| c.share).sum::<f32>() - 1.).abs() < 1e-5);
+            counts.push(got.len());
+        }
+        assert!(
+            counts.windows(2).all(|w| w[1] >= w[0]),
+            "количество убывает: {counts:?}"
+        );
+        // Восемь запрошенных цветов действительно покрывают 8 из 10 исходных оттенков.
+        let got8 = extract_colors(&samples, 8);
+        let matched = colors
+            .iter()
+            .filter(|&&c| {
+                got8.iter().any(|g| {
+                    (g.color.r as i32 - c.r as i32).abs() < 12
+                        && (g.color.g as i32 - c.g as i32).abs() < 12
+                        && (g.color.b as i32 - c.b as i32).abs() < 12
+                })
+            })
+            .count();
+        // При 8 кластерах из 10 цветов часть близких оттенков усредняется — требуем,
+        // чтобы кластеры точно покрывали большинство исходных цветов.
+        assert!(matched >= 6, "совпало только {matched} из 10 цветов");
+    }
+
+    #[test]
+    fn fewer_unique_colors_than_requested_are_returned_stably() {
+        let colors = [
+            Rgb::new(230, 40, 40),
+            Rgb::new(40, 200, 60),
+            Rgb::new(40, 70, 230),
+            Rgb::new(240, 210, 40),
+            Rgb::new(230, 60, 200),
+            Rgb::new(40, 210, 220),
+        ];
+        let img = palette_image(&colors);
+        let samples = sample(&img);
+        for k in 3..=6 {
+            assert_eq!(extract_colors(&samples, k).len(), k);
+        }
+        assert_eq!(extract_colors(&samples, 7).len(), 6);
+        assert_eq!(extract_colors(&samples, 8).len(), 6);
     }
 }

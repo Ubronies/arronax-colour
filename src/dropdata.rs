@@ -10,13 +10,18 @@ pub enum DropContent {
 
 pub fn is_image_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".webp", ".bmp"]
+    [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"]
         .iter()
         .any(|ext| lower.ends_with(ext))
 }
 
-fn has_image_signature(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG") || bytes.starts_with(b"BM") || bytes.starts_with(b"\xFF\xD8")
+pub fn has_image_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG")
+        || bytes.starts_with(b"BM")
+        || bytes.starts_with(b"\xFF\xD8")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
 }
 
 fn url_candidate(html: Option<&str>, url: Option<&str>, text: Option<&str>) -> Option<String> {
@@ -485,6 +490,21 @@ mod tests {
                 &["text/uri-list".into()]
             ),
             DropContent::Url(uri.into())
+        );
+    }
+
+    #[test]
+    fn recognizes_gif_and_webp_signatures_and_files() {
+        assert!(is_image_file("C:\\Temp\\анимация.GIF"));
+        assert!(is_image_file("photo.WebP"));
+        assert!(!is_image_file("note.txt"));
+        assert!(has_image_signature(b"GIF89a...."));
+        assert!(has_image_signature(b"RIFF\0\0\0\0WEBPVP8 "));
+        assert!(!has_image_signature(b"RIFF....WAVE"));
+        let gif = b"GIF89a....".to_vec();
+        assert_eq!(
+            resolve_clipboard(vec![], Some(gif.clone()), None, None, None, &["PNG".into()]),
+            DropContent::Bytes(gif)
         );
     }
 

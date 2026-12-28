@@ -241,17 +241,26 @@ fn append_colors(current: &mut Vec<Rgb>, additions: &[Rgb]) -> Result<(), &'stat
     Ok(())
 }
 
-fn show_extracted(ui: &AppWindow, colors: Vec<extract::Dominant>) {
+fn show_extracted(ui: &AppWindow, colors: Vec<extract::Dominant>, requested: usize) {
     let count = colors.len();
     ui.set_extracted(model(colors.into_iter().map(|c| Swatch {
         fraction: c.share,
         share: format!("{:.1} %", c.share * 100.).into(),
         ..swatch(c.color)
     })));
-    set_status(
-        ui,
-        format!("Цветов в изображении: {count}. Близкие оттенки объединены."),
-    );
+    if count < requested {
+        set_status(
+            ui,
+            format!(
+                "В изображении нашлось {count} различных цветов из запрошенных {requested}. Близкие оттенки объединены."
+            ),
+        );
+    } else {
+        set_status(
+            ui,
+            format!("Цветов в изображении: {count}. Близкие оттенки объединены."),
+        );
+    }
 }
 
 type Analysis = (image::RgbaImage, Vec<[f32; 3]>, Vec<extract::Dominant>);
@@ -317,11 +326,16 @@ fn start_image_analysis(
                 Ok((preview, samples, colors)) => {
                     ui.set_photo_name(name.into());
                     ui.set_photo(rgba_to_slint(&preview));
-                    show_extracted(&ui, colors);
+                    show_extracted(&ui, colors, k);
                     let weak = ui.as_weak();
                     ui.on_recalculate(move |count| {
                         if let Some(ui) = weak.upgrade() {
-                            show_extracted(&ui, extract::extract_colors(&samples, count as usize));
+                            let requested = count as usize;
+                            show_extracted(
+                                &ui,
+                                extract::extract_colors(&samples, requested),
+                                requested,
+                            );
                         }
                     });
                 }
@@ -347,9 +361,12 @@ fn open_image(ui: &AppWindow, path: PathBuf) {
         ui,
         name,
         move || {
-            Ok(image::ImageReader::open(&path)?
+            image::ImageReader::open(&path)?
                 .with_guessed_format()?
-                .decode()?)
+                .decode()
+                .context(
+                    "Не удалось декодировать изображение (поддерживаются PNG, JPEG, WebP, GIF, BMP)",
+                )
         },
         "Не удалось открыть изображение: ",
     );
@@ -382,7 +399,9 @@ fn paste_from_windows_clipboard(ui: &AppWindow) -> PasteAttempt {
                 ui,
                 "Из буфера обмена".into(),
                 move || {
-                    image::load_from_memory(&bytes).context("Не удалось распознать изображение")
+                    image::load_from_memory(&bytes).context(
+                        "Не удалось распознать изображение (поддерживаются PNG, JPEG, WebP, GIF, BMP)",
+                    )
                 },
                 "Не удалось открыть изображение из буфера: ",
             );
@@ -473,14 +492,7 @@ fn paste_image(ui: &AppWindow) {
 }
 
 fn is_image_path(path: &str) -> bool {
-    matches!(
-        std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
-    )
+    dropdata::is_image_file(path)
 }
 
 fn fetch_image_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
@@ -543,7 +555,7 @@ fn handle_drop(ui: &AppWindow, content: dropdata::DropContent) {
                 set_status(
                     ui,
                     format!(
-                        "Файл «{name}» не является изображением (нужен PNG, JPEG, WebP или BMP)"
+                        "Файл «{name}» не является изображением (нужен PNG, JPEG, WebP, GIF или BMP)"
                     ),
                 );
                 return;
@@ -808,7 +820,7 @@ fn setup_editor(ui: &AppWindow) {
         set_status(
             &ui,
             format!(
-                "{}: {} цветов. Нажмите «В палитру», чтобы перенести комплект.",
+                "{}: {} цветов. «Заменить палитру комплектом» или «Дополнить палитру».",
                 HARMONIES[index as usize].0, count
             ),
         );
@@ -925,7 +937,7 @@ fn setup_editor(ui: &AppWindow) {
             ui.set_page(1);
             set_status(
                 &ui,
-                "Палитра загружена. Нажмите на образец, чтобы выбрать цвет.",
+                "Палитра заменена. Нажмите на образец, чтобы выбрать цвет.",
             );
         }
     });
@@ -933,18 +945,23 @@ fn setup_editor(ui: &AppWindow) {
     ui.on_add_colors(move |harmony| {
         let Some(ui) = w.upgrade() else { return };
         let mut current: Vec<_> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
-        let additions = if harmony {
+        let single = (!harmony).then(|| Rgb::from_hsv(ui.get_hue(), ui.get_sat(), ui.get_val()));
+        let additions: Vec<Rgb> = if harmony {
             ui.get_harmonies()
                 .row_data(ui.get_scheme() as usize)
                 .map(|p| p.colors.iter().map(|s| rgb(&s)).collect())
                 .unwrap_or_default()
         } else {
-            vec![Rgb::from_hsv(ui.get_hue(), ui.get_sat(), ui.get_val())]
+            single.into_iter().collect()
         };
         match append_colors(&mut current, &additions) {
             Ok(()) => {
                 ui.set_palette(model(current.into_iter().map(swatch)));
-                set_status(&ui, "Палитра дополнена");
+                let message = match single {
+                    Some(c) => format!("Цвет {} добавлен в палитру", c.to_hex()),
+                    None => "Палитра дополнена недостающими цветами комплекта".to_string(),
+                };
+                set_status(&ui, message);
             }
             Err(e) => set_status(&ui, e),
         }

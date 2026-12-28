@@ -8,7 +8,8 @@ use std::sync::mpsc::Sender;
 use windows::core::{implement, Ref, Result as WinResult};
 use windows::Win32::Foundation::{HGLOBAL, HWND, POINTL};
 use windows::Win32::System::Com::{
-    IDataObject, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
+    IDataObject, IStream, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STREAM_SEEK_SET,
+    TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows::Win32::System::DataExchange::{GetClipboardFormatNameW, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -128,12 +129,12 @@ fn enumerate_formats(data: &IDataObject) -> Vec<String> {
     out
 }
 
-fn get_bytes(data: &IDataObject, cf: u32) -> Option<Vec<u8>> {
+fn get_hglobal_bytes(data: &IDataObject, cf: u32, lindex: i32) -> Option<Vec<u8>> {
     let fmt = FORMATETC {
         cfFormat: cf as u16,
         ptd: std::ptr::null_mut(),
         dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
+        lindex,
         tymed: TYMED_HGLOBAL.0 as u32,
     };
     let mut medium: STGMEDIUM = unsafe { data.GetData(&fmt).ok()? };
@@ -158,6 +159,100 @@ fn get_bytes(data: &IDataObject, cf: u32) -> Option<Vec<u8>> {
         ReleaseStgMedium(&mut medium);
     }
     (!bytes.is_empty()).then_some(bytes)
+}
+
+/// Некоторые приложения (Qt/Telegram, современные браузеры, Outlook) отдают PNG/HTML/FileContents
+/// не через HGLOBAL, а через COM IStream. Читаем поток целиком до 64 МБ.
+fn get_stream_bytes(data: &IDataObject, cf: u32, lindex: i32) -> Option<Vec<u8>> {
+    let fmt = FORMATETC {
+        cfFormat: cf as u16,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex,
+        tymed: TYMED_ISTREAM.0 as u32,
+    };
+    let mut medium: STGMEDIUM = unsafe { data.GetData(&fmt).ok()? };
+    let mut out = Vec::new();
+    unsafe {
+        let stream_opt: &Option<IStream> = &medium.u.pstm;
+        if let Some(stream) = stream_opt {
+            let _ = stream.Seek(0, STREAM_SEEK_SET, None);
+            let mut chunk = [0u8; 65536];
+            loop {
+                let mut read = 0u32;
+                let hr = stream.Read(
+                    chunk.as_mut_ptr() as *mut c_void,
+                    chunk.len() as u32,
+                    Some(&mut read),
+                );
+                if hr.0 < 0 || read == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..read as usize]);
+                if out.len() > 64 * 1024 * 1024 {
+                    break;
+                }
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn get_bytes(data: &IDataObject, cf: u32) -> Option<Vec<u8>> {
+    get_hglobal_bytes(data, cf, -1).or_else(|| get_stream_bytes(data, cf, -1))
+}
+
+fn get_file_contents_bytes(data: &IDataObject, cf: u32, lindex: i32) -> Option<Vec<u8>> {
+    get_hglobal_bytes(data, cf, lindex).or_else(|| get_stream_bytes(data, cf, lindex))
+}
+
+fn parse_file_group_names(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4])) as usize;
+    let mut names = Vec::new();
+    for i in 0..count.min(16) {
+        // FILEDESCRIPTORW: 4 + 16 + 8 + 8 + 4 + 24 + 8 = 72 байта до cFileName[260].
+        let base = 4 + i * 592 + 72;
+        if base + 520 > bytes.len() {
+            break;
+        }
+        let units: Vec<u16> = bytes[base..base + 520]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&u| u != 0)
+            .collect();
+        names.push(String::from_utf16_lossy(&units));
+    }
+    names
+}
+
+/// Виртуальные файлы (FileGroupDescriptorW + FileContents): Telegram/Outlook/Word
+/// могут не давать CF_HDROP, а отдавать содержимое картинки потоком.
+fn get_virtual_image(data: &IDataObject) -> Option<Vec<u8>> {
+    let desc = get_hglobal_bytes(data, clipboard_format("FileGroupDescriptorW"), -1)?;
+    let names = parse_file_group_names(&desc);
+    if names.is_empty() {
+        return None;
+    }
+    let contents = clipboard_format("FileContents");
+    let mut order: Vec<usize> = (0..names.len())
+        .filter(|&i| crate::dropdata::is_image_file(&names[i]))
+        .collect();
+    let rest: Vec<usize> = (0..names.len()).filter(|i| !order.contains(i)).collect();
+    order.extend(rest);
+    for idx in order {
+        if let Some(bytes) = get_file_contents_bytes(data, contents, idx as i32) {
+            if crate::dropdata::has_image_signature(&bytes) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
 }
 
 fn get_files(data: &IDataObject) -> Option<Vec<String>> {
@@ -223,14 +318,20 @@ pub(crate) fn collect_payload(data: &IDataObject) -> ClipboardPayload {
     }
     if image_bytes.is_none() {
         for cf in [8u32, 17u32] {
-            // CF_DIB, затем CF_DIBV5
+            // CF_DIB, затем CF_DIBV5; берём только тот вариант, который реально декодируется,
+            // иначе остаётся запасной путь arboard или понятная ошибка.
             if let Some(dib) = get_bytes(data, cf) {
                 if let Some(bmp) = dib_to_bmp(&dib) {
-                    image_bytes = Some(bmp);
-                    break;
+                    if image::load_from_memory(&bmp).is_ok() {
+                        image_bytes = Some(bmp);
+                        break;
+                    }
                 }
             }
         }
+    }
+    if image_bytes.is_none() {
+        image_bytes = get_virtual_image(data);
     }
     let html = get_bytes(data, clipboard_format("HTML Format"))
         .map(|b| String::from_utf8_lossy(&b).into_owned());
@@ -288,3 +389,27 @@ pub(crate) fn read_clipboard() -> Option<DropContent> {
 
 #[allow(dead_code)]
 fn _assert_hglobal(_: HGLOBAL) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_virtual_file_names_from_descriptor() {
+        // FILEGROUPDESCRIPTORW: cItems=2, два FILEDESCRIPTORW по 592 байта, имя с offset 72.
+        let mut bytes = vec![0u8; 4 + 2 * 592];
+        bytes[0] = 2;
+        for (i, name) in ["photo one.png", "фото два.webp"].iter().enumerate() {
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            let base = 4 + i * 592 + 72;
+            for (j, u) in wide.iter().enumerate() {
+                bytes[base + j * 2..base + j * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            parse_file_group_names(&bytes),
+            vec!["photo one.png".to_string(), "фото два.webp".to_string()]
+        );
+        assert!(parse_file_group_names(&[0u8; 2]).is_empty());
+    }
+}

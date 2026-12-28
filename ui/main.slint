@@ -607,7 +607,7 @@ export component AppWindow inherits Window {
                                 edited(v) => {root.set-hsv(root.hue,root.sat,v);}
                             }
                             Rectangle { vertical-stretch: 1; }
-                            Action { label: "Добавить цвет в палитру"; primary: true; clicked => {root.add-colors(false);} }
+                            Action { label: "Добавить этот цвет"; primary: true; clicked => {root.add-colors(false);} }
                         }
                     }
                     VerticalLayout {
@@ -669,12 +669,15 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        HorizontalLayout {
-                            height: 37px; spacing: 6px;
-                            Action { label: "В палитру"; primary: true; horizontal-stretch: 1; clicked => {root.apply-list(root.scheme-colors);} }
-                            Action { label: "Добавить"; clicked => {root.add-colors(true);} }
-                            Action { icon-only: true; width: 37px; icon: root.copy-icon; label: "Копировать комплект"; clicked => {root.copy-list(root.scheme-colors);} }
-                            Action { icon-only: true; width: 37px; icon: root.star-icon; label: "Добавить комплект в избранное"; clicked => {root.save-list(root.harmonies[root.scheme].name, root.scheme-colors);} }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Action { label: "Заменить палитру комплектом"; primary: true; horizontal-stretch: 1; clicked => {root.apply-list(root.scheme-colors);} }
+                            HorizontalLayout {
+                                height: 37px; spacing: 6px;
+                                Action { label: "Дополнить палитру"; horizontal-stretch: 1; clicked => {root.add-colors(true);} }
+                                Action { icon-only: true; width: 37px; icon: root.copy-icon; label: "Копировать комплект"; clicked => {root.copy-list(root.scheme-colors);} }
+                                Action { icon-only: true; width: 37px; icon: root.star-icon; label: "Сохранить комплект в избранное"; clicked => {root.save-list(root.harmonies[root.scheme].name, root.scheme-colors);} }
+                            }
                         }
                     }
                 }
