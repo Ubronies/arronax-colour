@@ -369,21 +369,27 @@ fn parse_data_object(data: &IDataObject) -> DropContent {
 /// Читает буфер обмена Windows через OLE IDataObject и разбирает все поддерживаемые форматы:
 /// CF_HDROP (файлы-картинки), PNG, CF_DIB/CF_DIBV5, HTML Format, URL, text/uri-list.
 /// Возвращает None только если сам буфер недоступен (тогда main пробует arboard).
-pub(crate) fn read_clipboard() -> Option<DropContent> {
+pub(crate) fn read_clipboard() -> Option<(DropContent, Option<String>)> {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::Ole::OleGetClipboard;
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let data = OleGetClipboard().ok()?;
         let p = collect_payload(&data);
-        Some(resolve_clipboard(
+        let source_url = crate::dropdata::clipboard_source_url(
+            p.html.as_deref(),
+            p.url.as_deref(),
+            p.text.as_deref(),
+        );
+        let content = resolve_clipboard(
             p.files,
             p.bytes,
             p.html.as_deref(),
             p.url.as_deref(),
             p.text.as_deref(),
             &p.formats,
-        ))
+        );
+        Some((content, source_url))
     }
 }
 

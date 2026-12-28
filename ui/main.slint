@@ -132,7 +132,7 @@ component RefCardView inherits Rectangle {
         VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 110px; height: 92px; border-radius: 8px;
+                width: 110px; height: 78px; border-radius: 8px;
                 background: #101114;
                 clip: true;
                 Image { width: 100%; height: 100%; source: root.card.thumb; image-fit: cover; }
@@ -152,6 +152,8 @@ component RefCardView inherits Rectangle {
 
 component SearchField inherits Rectangle {
     in-out property <string> text;
+    in property <string> label: "Ключевые слова:";
+    in property <length> label-width: 138px;
     height: 37px;
     background: Theme.canvas;
     border-radius: 8px;
@@ -159,7 +161,7 @@ component SearchField inherits Rectangle {
     border-color: entry.has-focus ? Theme.accent : Theme.line;
     HorizontalLayout {
         padding-left: 10px; padding-right: 10px; spacing: 8px;
-        Hint { width: 138px; text: "Ключевые слова:"; vertical-alignment: center; }
+        Hint { width: root.label-width; text: root.label; vertical-alignment: center; }
         entry := TextInput {
             horizontal-stretch: 1;
             color: Theme.ink;
@@ -167,7 +169,7 @@ component SearchField inherits Rectangle {
             font-size: 14px;
             vertical-alignment: center;
             text <=> root.text;
-            accessible-label: "Ключевые слова для поиска";
+            accessible-label: root.label;
         }
     }
 }
@@ -317,6 +319,9 @@ export component AppWindow inherits Window {
     in property <string> ref-link;
     in property <[Swatch]> ref-palette;
     in property <int> ref-score;
+    in-out property <int> search-source: 0;
+    in-out property <string> pinterest-token;
+    in property <bool> pinterest-has-token;
 
     callback generate(int);
     callback toggle-lock(int);
@@ -345,6 +350,10 @@ export component AppWindow inherits Window {
     callback save-ref-image();
     callback open-ref-source();
     callback open-pinterest();
+    callback set-search-source(int);
+    callback save-pinterest-token();
+    callback clear-pinterest-token();
+    callback paste-ref-from-clipboard();
 
     private property <string> copy-icon: "M9 8 H20 V21 H9 Z M15 5 V3 H4 V16 H6";
     private property <string> close-icon: "M6 6 L18 18 M18 6 L6 18";
@@ -391,7 +400,7 @@ export component AppWindow inherits Window {
                             root.status = i == 0 ? "Выберите набор или создайте свой вариант" :
                                 i == 1 ? "Выберите цвет на круге — комплект гармонии подберётся сам. Маркеры можно перетаскивать и выбирать." :
                                 i == 2 ? (root.ready ? "Нажмите на строку цвета, чтобы скопировать HEX" : "Выберите файл или перетащите его в окно") :
-                                (root.search-results.length == 0 ? "Поиск референсов по рабочей палитре через Openverse" : root.search-message);
+                                (root.search-results.length == 0 ? "Поиск референсов по рабочей палитре: Openverse и Pinterest" : root.search-message);
                         }
                     }
                 }
@@ -897,14 +906,16 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     horizontal-stretch: 1; spacing: 10px;
                     HorizontalLayout {
-                        height: 34px; spacing: 10px;
+                        height: 34px; spacing: 6px;
                         Heading { text: "Референсы по палитре"; horizontal-stretch: 1; }
-                        Action { label: "Pinterest в браузере"; quiet: true; clicked => {root.open-pinterest();} }
+                        Action { label: "Openverse"; size: 32px; selected: root.search-source == 0; clicked => {root.set-search-source(0);} }
+                        Action { label: "Pinterest"; size: 32px; selected: root.search-source == 1; clicked => {root.set-search-source(1);} }
+                        Action { label: "Pinterest в браузере"; quiet: true; size: 32px; clicked => {root.open-pinterest();} }
                     }
                     HorizontalLayout {
                         height: 37px; spacing: 8px;
                         SearchField { text <=> root.search-query; horizontal-stretch: 1; }
-                        Action { label: root.search-loading ? "Ищем…" : "Найти по палитре"; primary: true; disabled: root.search-loading || root.palette.length == 0; clicked => {root.search-images();} }
+                        Action { label: root.search-loading ? "Ищем…" : (root.search-source == 1 ? "Найти в Pinterest" : "Найти по палитре"); primary: true; disabled: root.search-loading || root.palette.length == 0; clicked => {root.search-images();} }
                     }
                     HorizontalLayout {
                         height: 22px; spacing: 6px;
@@ -912,8 +923,35 @@ export component AppWindow inherits Window {
                         for s in root.palette : Rectangle { width: 20px; height: 14px; border-radius: 4px; background: s.color; border-width: 1px; border-color: rgba(255, 255, 255, 0.24); }
                         Hint {
                             text: root.palette.length == 0 ? "пуста — соберите цвета в «Кругах» или перенесите из «Изображения» кнопкой «В палитру»" :
+                                root.search-source == 1 ? "Pinterest API (OAuth-токен) · без токена — браузер и вставка из буфера" :
                                 "Openverse: открытый API, свободные лицензии (CC0, PDM, CC BY, BY-SA)";
                             font-size: 11px; horizontal-stretch: 1;
+                        }
+                    }
+                    if root.search-source == 1 : VerticalLayout {
+                        spacing: 5px;
+                        HorizontalLayout {
+                            height: 37px; spacing: 6px;
+                            if !root.pinterest-has-token : SearchField {
+                                text <=> root.pinterest-token;
+                                label: "Токен Pinterest:"; label-width: 124px;
+                                horizontal-stretch: 1;
+                            }
+                            if root.pinterest-has-token : Rectangle {
+                                horizontal-stretch: 1; height: 37px; border-radius: 8px; background: Theme.surface;
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px;
+                                    Hint { text: "Токен Pinterest сохранён локально"; font-size: 12px; vertical-alignment: center; }
+                                }
+                            }
+                            if !root.pinterest-has-token : Action { label: "Сохранить токен"; primary: true; disabled: root.pinterest-token == ""; clicked => {root.save-pinterest-token();} }
+                            if root.pinterest-has-token : Action { label: "Удалить токен"; quiet: true; clicked => {root.clear-pinterest-token();} }
+                            Action { label: "Вставить картинку из буфера"; clicked => {root.paste-ref-from-clipboard();} }
+                        }
+                        Hint {
+                            text: root.pinterest-has-token ? "Pinterest API: поиск по ключевым словам и цветам палитры; результаты ранжируются по близости палитры." :
+                                "Официальный Pinterest API требует OAuth-токен приложения с правом pins:read. Без токена откройте Pinterest в браузере, скопируйте картинку (правой кнопкой → «Копировать изображение») и нажмите «Вставить картинку из буфера».";
+                            font-size: 11px; wrap: word-wrap; horizontal-stretch: 1;
                         }
                     }
                     Rectangle {
@@ -972,11 +1010,11 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             height: 37px; spacing: 6px;
                             Action { label: "Копировать картинку"; primary: true; horizontal-stretch: 1; clicked => {root.copy-ref-image();} }
-                            Action { icon-only: true; width: 37px; icon: root.copy-icon; label: "Копировать ссылку на источник"; clicked => {root.copy-text(root.ref-link);} }
+                            Action { icon-only: true; width: 37px; icon: root.copy-icon; label: "Копировать ссылку на источник"; disabled: root.ref-link == ""; clicked => {root.copy-text(root.ref-link);} }
                         }
                         HorizontalLayout {
                             height: 37px; spacing: 6px;
-                            Action { label: "Открыть источник"; horizontal-stretch: 1; clicked => {root.open-ref-source();} }
+                            Action { label: "Открыть источник"; horizontal-stretch: 1; disabled: root.ref-link == ""; clicked => {root.open-ref-source();} }
                             Action { icon-only: true; width: 37px; icon: root.download-icon; label: "Сохранить картинку"; clicked => {root.save-ref-image();} }
                         }
                         HorizontalLayout {

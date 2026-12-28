@@ -383,7 +383,7 @@ enum PasteAttempt {
 #[cfg(windows)]
 fn paste_from_windows_clipboard(ui: &AppWindow) -> PasteAttempt {
     use dropdata::DropContent;
-    let Some(content) = drop_target::read_clipboard() else {
+    let Some((content, _source_url)) = drop_target::read_clipboard() else {
         return PasteAttempt::Unavailable;
     };
     match content {
@@ -606,6 +606,57 @@ fn handle_drop(ui: &AppWindow, content: dropdata::DropContent) {
 struct RefResult {
     hit: search::SearchHit,
     thumb: image::RgbaImage,
+    /// Оригинальные байты для референсов, вставленных из буфера вручную.
+    bytes: Option<Vec<u8>>,
+}
+
+fn manual_ref_result(
+    img: &image::RgbaImage,
+    bytes: Vec<u8>,
+    link: Option<String>,
+    target: &[Rgb],
+) -> anyhow::Result<RefResult> {
+    let samples = extract::sample(img);
+    anyhow::ensure!(!samples.is_empty(), "В картинке нет видимых пикселей");
+    let extracted = extract::extract_colors(&samples, 6);
+    let palette: Vec<Rgb> = extracted.iter().map(|c| c.color).collect();
+    let score = search::score_match(target, &palette);
+    let link = link
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .unwrap_or_default();
+    let source = if link.to_ascii_lowercase().contains("pinterest.") {
+        "Pinterest (вставлено из буфера)"
+    } else if link.is_empty() {
+        "Буфер обмена"
+    } else {
+        "Буфер обмена / браузер"
+    };
+    let hit = search::SearchHit {
+        id: "clipboard".to_string(),
+        title: "Референс из буфера обмена".to_string(),
+        author: "Скопировано вручную".to_string(),
+        license: "Условия источника не определены".to_string(),
+        license_url: String::new(),
+        source: source.to_string(),
+        landing_url: link,
+        image_url: String::new(),
+        thumbnail_url: String::new(),
+        attribution: "Референс вставлен пользователем из буфера обмена".to_string(),
+        score,
+        palette,
+    };
+    let thumb = if img.width() > 360 || img.height() > 240 {
+        image::DynamicImage::ImageRgba8(img.clone())
+            .thumbnail(360, 240)
+            .to_rgba8()
+    } else {
+        img.clone()
+    };
+    Ok(RefResult {
+        hit,
+        thumb,
+        bytes: Some(bytes),
+    })
 }
 
 fn ref_card(idx: usize, r: &RefResult) -> RefCard {
@@ -1506,11 +1557,15 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Поиск референсов по палитре через открытый Openverse API.
+    // Поиск референсов по палитре: Openverse (без ключа) и Pinterest API (OAuth-токен владельца).
     let ref_results: Arc<Mutex<Vec<RefResult>>> = Arc::new(Mutex::new(Vec::new()));
+    let pinterest_token: Arc<Mutex<Option<String>>> =
+        Arc::new(Mutex::new(search::load_pinterest_token()));
+    ui.set_pinterest_has_token(pinterest_token.lock().unwrap().is_some());
     {
         let w = ui.as_weak();
         let store = ref_results.clone();
+        let token_state = pinterest_token.clone();
         ui.on_search_images(move || {
             let Some(ui) = w.upgrade() else { return };
             if ui.get_search_loading() {
@@ -1528,17 +1583,45 @@ fn main() -> anyhow::Result<()> {
                 );
                 return;
             }
+            let source = ui.get_search_source();
+            let token = token_state.lock().unwrap().clone();
+            if source == 1 && token.is_none() {
+                ui.set_search_message(
+                    "Нет токена Pinterest API. Вставьте OAuth-токен с правом pins:read в поле «Токен Pinterest» и нажмите «Сохранить токен», либо используйте «Pinterest в браузере» и «Вставить картинку из буфера»."
+                        .into(),
+                );
+                set_status(
+                    &ui,
+                    "Для поиска в Pinterest нужен токен Pinterest API (pins:read)",
+                );
+                return;
+            }
             let keywords = ui.get_search_query().to_string();
+            let token_for_search = if source == 1 { token } else { None };
             ui.set_search_loading(true);
             ui.set_search_selected(-1);
             ui.set_search_results(model(std::iter::empty::<RefCard>()));
-            ui.set_search_message("Ищем изображения в Openverse…".into());
-            set_status(&ui, "Ищем референсы по палитре…");
+            ui.set_search_message(if source == 1 {
+                "Ищем изображения в Pinterest…".into()
+            } else {
+                "Ищем изображения в Openverse…".into()
+            });
+            set_status(
+                &ui,
+                if source == 1 {
+                    "Ищем референсы в Pinterest по палитре…"
+                } else {
+                    "Ищем референсы по палитре…"
+                },
+            );
             let weak = w.clone();
             let store2 = store.clone();
             std::thread::spawn(move || {
                 let res: anyhow::Result<(Vec<RefResult>, u64)> = (|| {
-                    let (hits, total) = search::fetch_openverse(&colors, &keywords)?;
+                    let (hits, total) = match token_for_search.as_deref() {
+                        Some(tok) => search::fetch_pinterest(tok, &colors, &keywords)?,
+                        None => search::fetch_openverse(&colors, &keywords)?,
+                    };
                     let mut out = Vec::new();
                     for mut hit in hits.into_iter().take(12) {
                         let Ok(img) = search::download_thumbnail(&hit.thumbnail_url) else {
@@ -1557,7 +1640,7 @@ fn main() -> anyhow::Result<()> {
                         } else {
                             img.to_rgba8()
                         };
-                        out.push(RefResult { hit, thumb });
+                        out.push(RefResult { hit, thumb, bytes: None });
                     }
                     out.sort_by_key(|a| std::cmp::Reverse(a.hit.score));
                     out.truncate(6);
@@ -1628,10 +1711,14 @@ fn main() -> anyhow::Result<()> {
         ui.on_copy_ref_image(move || {
             let Some(ui) = w.upgrade() else { return };
             let selected = ui.get_search_selected();
-            let Some((url, title)) = (|| {
+            let Some((url, title, cached)) = (|| {
                 let g = store.lock().ok()?;
                 let r = g.get(selected as usize)?;
-                Some((r.hit.image_url.clone(), r.hit.title.clone()))
+                Some((
+                    r.hit.image_url.clone(),
+                    r.hit.title.clone(),
+                    r.bytes.clone(),
+                ))
             })() else {
                 return;
             };
@@ -1639,7 +1726,10 @@ fn main() -> anyhow::Result<()> {
             let weak = w.clone();
             std::thread::spawn(move || {
                 let res: anyhow::Result<image::RgbaImage> = (|| {
-                    let bytes = search::download_bytes(&url, 64 * 1024 * 1024, 25)?;
+                    let bytes = match cached {
+                        Some(bytes) => bytes,
+                        None => search::download_bytes(&url, 64 * 1024 * 1024, 25)?,
+                    };
                     Ok(image::load_from_memory(&bytes)
                         .context("Не удалось распознать изображение")?
                         .to_rgba8())
@@ -1668,10 +1758,14 @@ fn main() -> anyhow::Result<()> {
         ui.on_save_ref_image(move || {
             let Some(ui) = w.upgrade() else { return };
             let selected = ui.get_search_selected();
-            let Some((url, title)) = (|| {
+            let Some((url, title, cached)) = (|| {
                 let g = store.lock().ok()?;
                 let r = g.get(selected as usize)?;
-                Some((r.hit.image_url.clone(), r.hit.title.clone()))
+                Some((
+                    r.hit.image_url.clone(),
+                    r.hit.title.clone(),
+                    r.bytes.clone(),
+                ))
             })() else {
                 return;
             };
@@ -1689,7 +1783,10 @@ fn main() -> anyhow::Result<()> {
             let weak = w.clone();
             std::thread::spawn(move || {
                 let res = (|| -> anyhow::Result<()> {
-                    let bytes = search::download_bytes(&url, 64 * 1024 * 1024, 25)?;
+                    let bytes = match cached {
+                        Some(bytes) => bytes,
+                        None => search::download_bytes(&url, 64 * 1024 * 1024, 25)?,
+                    };
                     std::fs::write(&path, &bytes)
                         .with_context(|| format!("Не удалось записать файл {}", path.display()))?;
                     Ok(())
@@ -1739,6 +1836,176 @@ fn main() -> anyhow::Result<()> {
                 Ok(()) => set_status(&ui, "Pinterest открыт в браузере"),
                 Err(e) => set_status(&ui, format!("Не удалось открыть браузер: {e}")),
             }
+        });
+    }
+
+    {
+        let w = ui.as_weak();
+        let store = ref_results.clone();
+        ui.on_set_search_source(move |src| {
+            let Some(ui) = w.upgrade() else { return };
+            let src = if src == 1 { 1 } else { 0 };
+            ui.set_search_source(src);
+            ui.set_search_selected(-1);
+            ui.set_search_results(model(std::iter::empty::<RefCard>()));
+            if let Ok(mut g) = store.lock() {
+                g.clear();
+            }
+            if src == 1 {
+                let msg = if ui.get_pinterest_has_token() {
+                    "Pinterest API: токен сохранён. Нажмите «Найти в Pinterest» или вставьте картинку из буфера."
+                } else {
+                    "Pinterest: нужен OAuth-токен (pins:read) для API. Без токена откройте Pinterest в браузере, скопируйте картинку и нажмите «Вставить картинку из буфера»."
+                };
+                ui.set_search_message(msg.into());
+                set_status(&ui, "Источник: Pinterest");
+            } else {
+                ui.set_search_message("".into());
+                set_status(&ui, "Источник: Openverse (свободные лицензии)");
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let state = pinterest_token.clone();
+        ui.on_save_pinterest_token(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let token = ui.get_pinterest_token().trim().to_string();
+            match search::save_pinterest_token(&token) {
+                Ok(()) => {
+                    *state.lock().unwrap() = Some(token);
+                    ui.set_pinterest_has_token(true);
+                    ui.set_pinterest_token("".into());
+                    ui.set_search_message(
+                        "Токен Pinterest сохранён локально. Нажмите «Найти в Pinterest».".into(),
+                    );
+                    set_status(&ui, "Токен Pinterest сохранён локально");
+                }
+                Err(e) => {
+                    ui.set_search_message(format!("Не удалось сохранить токен: {e}").into());
+                    set_status(&ui, format!("Не удалось сохранить токен Pinterest: {e}"));
+                }
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let state = pinterest_token.clone();
+        ui.on_clear_pinterest_token(move || {
+            let Some(ui) = w.upgrade() else { return };
+            search::clear_pinterest_token();
+            *state.lock().unwrap() = None;
+            ui.set_pinterest_has_token(false);
+            ui.set_pinterest_token("".into());
+            ui.set_search_message(
+                "Токен Pinterest удалён. Для API нужен новый токен (pins:read).".into(),
+            );
+            set_status(&ui, "Токен Pinterest удалён");
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let store = ref_results.clone();
+        ui.on_paste_ref_from_clipboard(move || {
+            enum ClipJob {
+                Bytes(Vec<u8>, Option<String>),
+                Path(PathBuf, Option<String>),
+                Url(String, Option<String>),
+            }
+            let Some(ui) = w.upgrade() else { return };
+            if ui.get_search_loading() {
+                return;
+            }
+            let target: Vec<Rgb> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
+            let mut detail = String::new();
+            let mut job: Option<ClipJob> = None;
+            #[cfg(windows)]
+            {
+                use dropdata::DropContent;
+                if let Some((content, link)) = drop_target::read_clipboard() {
+                    job = match content {
+                        DropContent::Files(files) => files
+                            .first()
+                            .map(|p| ClipJob::Path(PathBuf::from(p), link)),
+                        DropContent::Bytes(b) => Some(ClipJob::Bytes(b, link)),
+                        DropContent::Url(u) => Some(ClipJob::Url(u, link)),
+                        DropContent::Unsupported(d) => {
+                            detail = d;
+                            None
+                        }
+                    };
+                }
+            }
+            if job.is_none() {
+                if let Ok(img) = clipboard_image() {
+                    let mut bytes = Vec::new();
+                    if image::DynamicImage::ImageRgba8(img)
+                        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+                        .is_ok()
+                    {
+                        job = Some(ClipJob::Bytes(bytes, None));
+                    }
+                }
+            }
+            let Some(job) = job else {
+                let msg = if detail.is_empty() {
+                    "В буфере обмена нет картинки для референса. Скопируйте изображение (например, в Pinterest правой кнопкой → «Копировать изображение») и повторите.".to_string()
+                } else {
+                    format!("В буфере обмена нет картинки для референса (найдено: {detail}). Скопируйте изображение и повторите.")
+                };
+                ui.set_search_message(msg.clone().into());
+                set_status(&ui, msg);
+                return;
+            };
+            ui.set_search_loading(true);
+            ui.set_search_message("Читаем картинку из буфера…".into());
+            set_status(&ui, "Добавляем референс из буфера…");
+            let weak = w.clone();
+            let store2 = store.clone();
+            std::thread::spawn(move || {
+                let res: anyhow::Result<RefResult> = (|| {
+                    let (bytes, link) = match job {
+                        ClipJob::Bytes(b, l) => (b, l),
+                        ClipJob::Path(p, l) => (
+                            std::fs::read(&p)
+                                .with_context(|| format!("Не удалось прочитать {}", p.display()))?,
+                            l,
+                        ),
+                        ClipJob::Url(u, l) => (fetch_image_bytes(&u)?, l),
+                    };
+                    let img = image::load_from_memory(&bytes)
+                        .context("Не удалось распознать изображение (поддерживаются PNG, JPEG, WebP, GIF, BMP)")?
+                        .to_rgba8();
+                    manual_ref_result(&img, bytes, link, &target)
+                })();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_search_loading(false);
+                    match res {
+                        Ok(r) => {
+                            let mut g = store2.lock().unwrap();
+                            g.insert(0, r);
+                            g.truncate(6);
+                            let cards: Vec<RefCard> =
+                                g.iter().enumerate().map(|(i, r)| ref_card(i, r)).collect();
+                            if let Some(first) = g.first() {
+                                set_ref_selected(&ui, first, 0);
+                            }
+                            drop(g);
+                            ui.set_search_results(model(cards.into_iter()));
+                            ui.set_search_message(
+                                "Референс из буфера добавлен: палитра извлечена, доступны копирование, сохранение, избранное и перенос в «Круги»."
+                                    .into(),
+                            );
+                            set_status(&ui, "Референс из буфера добавлен");
+                        }
+                        Err(e) => {
+                            let msg = format!("Не удалось добавить референс из буфера: {e}");
+                            ui.set_search_message(msg.clone().into());
+                            set_status(&ui, msg);
+                        }
+                    }
+                });
+            });
         });
     }
 

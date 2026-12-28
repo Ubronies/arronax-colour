@@ -3,9 +3,10 @@
 //! поэтому в приложении используются только легальные открытые источники.
 
 use crate::color::Rgb;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::io::Read;
+use std::path::PathBuf;
 use std::time::Duration;
 
 const OPENVERSE_SEARCH: &str = "https://api.openverse.org/v1/images/";
@@ -335,6 +336,180 @@ pub fn pinterest_search_url(colors: &[Rgb], keywords: &str) -> String {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Pinterest API v5 (только официальный API с OAuth-токеном владельца).
+// Токен хранится локально в %APPDATA%\ArronaxColour\pinterest-token.txt и не попадает в git/логи.
+// ---------------------------------------------------------------------------
+
+pub fn pinterest_token_path() -> PathBuf {
+    let base = std::env::var_os("ARRONAX_APPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("ArronaxColour");
+    base.join("pinterest-token.txt")
+}
+
+pub fn load_pinterest_token() -> Option<String> {
+    std::fs::read_to_string(pinterest_token_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_pinterest_token(token: &str) -> Result<()> {
+    let token = token.trim();
+    ensure!(!token.is_empty(), "Токен Pinterest пуст");
+    ensure!(
+        !token.chars().any(char::is_whitespace),
+        "Токен Pinterest не должен содержать пробелы"
+    );
+    let path = pinterest_token_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("Не удалось создать папку настроек")?;
+    }
+    std::fs::write(&path, token).context("Не удалось сохранить токен Pinterest")?;
+    Ok(())
+}
+
+pub fn clear_pinterest_token() {
+    let _ = std::fs::remove_file(pinterest_token_path());
+}
+
+#[derive(Deserialize)]
+struct PinterestResponse {
+    #[serde(default)]
+    items: Vec<PinItem>,
+}
+
+#[derive(Deserialize)]
+struct PinItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    media: Option<PinMedia>,
+}
+
+#[derive(Deserialize)]
+struct PinMedia {
+    #[serde(default)]
+    images: std::collections::HashMap<String, PinImage>,
+}
+
+#[derive(Deserialize)]
+struct PinImage {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+}
+
+/// Разбирает ответ `GET /v5/search/pins`: берёт изображение-оригинал и превью ~600 px,
+/// ссылкой на источник считает страницу пина Pinterest.
+pub fn parse_pinterest(body: &str) -> Result<(Vec<SearchHit>, u64)> {
+    let r: PinterestResponse =
+        serde_json::from_str(body).context("Не удалось разобрать ответ Pinterest")?;
+    let mut hits = Vec::new();
+    for item in r.items {
+        let Some(media) = item.media else { continue };
+        let mut images: Vec<(&String, &PinImage)> = media
+            .images
+            .iter()
+            .filter(|(_, img)| is_http_url(&img.url))
+            .collect();
+        if images.is_empty() {
+            continue;
+        }
+        images.sort_by_key(|(k, img)| {
+            let area = img.width as u64 * img.height as u64;
+            // «originals» обычно самый большой; при равной площади предпочитаем его.
+            (area, k.as_str() == "originals")
+        });
+        let original = images.last().map(|(_, img)| *img).unwrap();
+        let thumb = images
+            .iter()
+            .map(|(_, img)| *img)
+            .filter(|img| img.width >= 200 || img.width == 0)
+            .min_by_key(|img| (img.width as i64 - 600).abs())
+            .unwrap_or(original);
+        let id = item.id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let title = item
+            .title
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| item.description.filter(|t| !t.trim().is_empty()))
+            .map(|t| shorten(&t, 64))
+            .unwrap_or_else(|| format!("Pinterest Pin {id}"));
+        let landing = format!("https://www.pinterest.com/pin/{id}/");
+        hits.push(SearchHit {
+            id: id.clone(),
+            title,
+            author: "Автор Pinterest".to_string(),
+            license: "Pinterest API".to_string(),
+            license_url: String::new(),
+            source: "Pinterest".to_string(),
+            landing_url: landing.clone(),
+            image_url: original.url.clone(),
+            thumbnail_url: thumb.url.clone(),
+            attribution: format!("Pinterest Pin {id}: {landing}"),
+            score: 0,
+            palette: Vec::new(),
+        });
+    }
+    let count = hits.len() as u64;
+    Ok((hits, count))
+}
+
+/// Официальный поиск Pinterest по ключевым словам/цветам палитры.
+/// Требует OAuth-токен с правом `pins:read`; без токена вернёт понятную ошибку.
+pub fn fetch_pinterest(
+    token: &str,
+    colors: &[Rgb],
+    keywords: &str,
+) -> Result<(Vec<SearchHit>, u64)> {
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("Не задан токен Pinterest API");
+    }
+    let url = format!(
+        "https://api.pinterest.com/v5/search/pins?query={}&page_size=12",
+        encode_query(&build_query(colors, keywords))
+    );
+    let r = agent(25)
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|_| anyhow::anyhow!("нет связи с API Pinterest. Проверьте интернет."))?;
+    let status = r.status().as_u16();
+    if status == 401 || status == 403 {
+        bail!(
+            "Pinterest отклонил токен (ошибка {status}). Проверьте токен и право pins:read в приложении Pinterest."
+        );
+    }
+    if status == 429 {
+        bail!("Pinterest временно ограничил частоту запросов. Попробуйте позже.");
+    }
+    if status != 200 {
+        bail!("Pinterest API вернул ошибку {status}");
+    }
+    let mut body = String::new();
+    r.into_body()
+        .into_reader()
+        .take(MAX_RESPONSE)
+        .read_to_string(&mut body)
+        .context("Не удалось прочитать ответ Pinterest")?;
+    parse_pinterest(&body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +564,38 @@ mod tests {
         assert!(long.chars().count() <= 64);
         assert!(long.ends_with('…'));
         assert_eq!(shorten("Короткий заголовок", 64), "Короткий заголовок");
+    }
+
+    #[test]
+    fn parses_pinterest_pins_and_picks_images() {
+        let body = r#"{
+            "items": [
+                {
+                    "id": "123456789",
+                    "title": "Sunset palette #sunset",
+                    "description": "warm sky",
+                    "media": {
+                        "images": {
+                            "150x150": {"url":"https://i.pinimg.com/150.jpg","width":150,"height":150},
+                            "600x": {"url":"https://i.pinimg.com/600.jpg","width":600,"height":400},
+                            "originals": {"url":"https://i.pinimg.com/orig.jpg","width":1200,"height":800}
+                        }
+                    }
+                },
+                {"id": "no-media", "title": "skip me"},
+                {"id": "video", "title": "skip video", "media": {"images": {}}}
+            ]
+        }"#;
+        let (hits, count) = parse_pinterest(body).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert_eq!(hit.title, "Sunset palette #sunset");
+        assert_eq!(hit.image_url, "https://i.pinimg.com/orig.jpg");
+        assert_eq!(hit.thumbnail_url, "https://i.pinimg.com/600.jpg");
+        assert_eq!(hit.landing_url, "https://www.pinterest.com/pin/123456789/");
+        assert_eq!(hit.source, "Pinterest");
+        assert_eq!(hit.license, "Pinterest API");
     }
 
     #[test]

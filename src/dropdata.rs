@@ -125,6 +125,22 @@ pub fn resolve_clipboard(
     })
 }
 
+/// Ссылка на исходную страницу из буфера (для ручной вставки референса с Pinterest):
+/// сначала SourceURL из HTML Format, затем URL/HTML-картинка/text.
+pub fn clipboard_source_url(
+    html: Option<&str>,
+    url: Option<&str>,
+    text: Option<&str>,
+) -> Option<String> {
+    if let Some(base) = html.and_then(html_base_url) {
+        let l = base.to_ascii_lowercase();
+        if l.starts_with("http://") || l.starts_with("https://") {
+            return Some(base);
+        }
+    }
+    url_candidate(html, url, text)
+}
+
 fn html_base_url(html: &str) -> Option<String> {
     for line in html.lines() {
         let trimmed = line.trim();
