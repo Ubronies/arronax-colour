@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const OPENVERSE_SEARCH: &str = "https://api.openverse.org/v1/images/";
-const USER_AGENT: &str = "ArronaxColour/0.12 (desktop palette reference search; https://github.com/Ubronies/arronax-colour)";
+const USER_AGENT: &str = "ArronaxColour/0.14 (desktop palette reference search; https://github.com/Ubronies/arronax-colour)";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +27,11 @@ pub struct SearchHit {
     pub attribution: String,
     pub score: u8,
     pub palette: Vec<Rgb>,
+    pub tags: Vec<String>,
+    /// Название выбранной темы, оценка соответствия (0..100) и итоговая оценка (палитра + тема).
+    pub theme: String,
+    pub theme_score: u8,
+    pub rank_score: u8,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +68,606 @@ struct OpenverseItem {
     provider: Option<String>,
     #[serde(default)]
     attribution: Option<String>,
+    #[serde(default)]
+    tags: Vec<OpenverseTag>,
+}
+
+#[derive(Deserialize)]
+struct OpenverseTag {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Тематический пресет для поиска референсов окраса персонажа.
+/// `query` — короткий английский запрос (Openverse ищет по тегам/описаниям),
+/// `terms` — слова, по которым оценивается тематическая релевантность результата,
+/// `exclude` — типичные нерелевантные общие сюжеты (закаты, пейзажи и т.п.).
+pub struct ThemePreset {
+    #[allow(dead_code)]
+    pub id: &'static str,
+    pub label: &'static str,
+    pub query: &'static str,
+    pub terms: &'static [&'static str],
+    pub exclude: &'static [&'static str],
+}
+
+const LANDSCAPE_EXCLUDE: &[&str] = &[
+    "sunset",
+    "sunrise",
+    "landscape",
+    "skyscape",
+    "cityscape",
+    "horizon",
+    "beach",
+    "mountain",
+    "mountains",
+    "clouds",
+    "sky",
+    "building",
+    "architecture",
+    "street",
+    "road",
+    "field",
+    "forest",
+    "lake",
+    "river",
+    "nature",
+];
+
+const CHARACTER_EXCLUDE: &[&str] = &[
+    "sunset",
+    "sunrise",
+    "landscape",
+    "skyscape",
+    "cityscape",
+    "horizon",
+    "beach",
+    "mountain",
+    "mountains",
+    "clouds",
+    "building",
+    "architecture",
+    "street",
+    "road",
+    "car",
+    "flower",
+    "flowers",
+];
+
+pub const THEMES: &[ThemePreset] = &[
+    ThemePreset {
+        id: "any",
+        label: "Все",
+        query: "",
+        terms: &[],
+        exclude: &[],
+    },
+    ThemePreset {
+        id: "animals",
+        label: "Животные",
+        query: "animal art",
+        terms: &[
+            "animal",
+            "animals",
+            "wildlife",
+            "creature",
+            "fauna",
+            "fox",
+            "wolf",
+            "cat",
+            "cats",
+            "dog",
+            "dogs",
+            "bird",
+            "birds",
+            "deer",
+            "bear",
+            "rabbit",
+            "horse",
+            "tiger",
+            "lion",
+            "pet",
+            "pets",
+            "feline",
+            "canine",
+            "mammal",
+            "reptile",
+            "amphibian",
+            "zoo",
+            "safari",
+        ],
+        exclude: LANDSCAPE_EXCLUDE,
+    },
+    ThemePreset {
+        id: "characters",
+        label: "Персонажи",
+        query: "character design",
+        terms: &[
+            "character",
+            "characters",
+            "oc",
+            "original",
+            "persona",
+            "illustration",
+            "cartoon",
+            "anime",
+            "fantasy",
+            "comic",
+            "drawing",
+            "creature",
+            "human",
+            "portrait",
+            "elf",
+            "fairy",
+            "warrior",
+            "hero",
+            "villain",
+            "person",
+            "people",
+            "figure",
+            "costume",
+            "concept",
+        ],
+        exclude: CHARACTER_EXCLUDE,
+    },
+    ThemePreset {
+        id: "art",
+        label: "Арты",
+        query: "digital illustration",
+        terms: &[
+            "art",
+            "arts",
+            "illustration",
+            "illustrations",
+            "drawing",
+            "painting",
+            "sketch",
+            "digital",
+            "concept",
+            "fanart",
+            "artist",
+            "comic",
+            "cartoon",
+            "anime",
+            "fantasy",
+            "creature",
+            "character",
+            "portrait",
+            "watercolor",
+            "ink",
+        ],
+        exclude: CHARACTER_EXCLUDE,
+    },
+    ThemePreset {
+        id: "birds",
+        label: "Птицы",
+        query: "bird art",
+        terms: &[
+            "bird", "birds", "avian", "owl", "parrot", "eagle", "feather", "feathers", "wing",
+            "wings", "crow", "raven", "sparrow", "penguin", "flamingo", "duck", "hen", "rooster",
+            "hawk", "falcon", "peacock", "swan",
+        ],
+        exclude: LANDSCAPE_EXCLUDE,
+    },
+    ThemePreset {
+        id: "cats",
+        label: "Кошки",
+        query: "cat art",
+        terms: &[
+            "cat", "cats", "kitten", "kittens", "feline", "meow", "tabby", "tomcat", "kitty",
+        ],
+        exclude: LANDSCAPE_EXCLUDE,
+    },
+    ThemePreset {
+        id: "dogs",
+        label: "Собаки",
+        query: "dog art",
+        terms: &[
+            "dog",
+            "dogs",
+            "puppy",
+            "puppies",
+            "canine",
+            "hound",
+            "retriever",
+            "bulldog",
+            "husky",
+            "corgi",
+            "shepherd",
+            "terrier",
+            "spaniel",
+        ],
+        exclude: LANDSCAPE_EXCLUDE,
+    },
+    ThemePreset {
+        id: "dragons",
+        label: "Драконы",
+        query: "dragon art",
+        terms: &[
+            "dragon", "dragons", "wyvern", "drake", "wyrm", "serpent", "reptile", "fantasy",
+            "creature", "monster",
+        ],
+        exclude: LANDSCAPE_EXCLUDE,
+    },
+    ThemePreset {
+        id: "furry",
+        label: "Фурри",
+        query: "furry art",
+        terms: &[
+            "furry",
+            "anthro",
+            "anthropomorphic",
+            "fursona",
+            "kemono",
+            "werewolf",
+            "creature",
+            "character",
+            "animal",
+            "costume",
+        ],
+        exclude: LANDSCAPE_EXCLUDE,
+    },
+    ThemePreset {
+        id: "insects",
+        label: "Насекомые",
+        query: "insect art",
+        terms: &[
+            "insect",
+            "insects",
+            "bug",
+            "bugs",
+            "beetle",
+            "butterfly",
+            "moth",
+            "bee",
+            "spider",
+            "mantis",
+            "ant",
+            "dragonfly",
+            "wing",
+            "wings",
+            "caterpillar",
+            "ladybug",
+        ],
+        exclude: LANDSCAPE_EXCLUDE,
+    },
+    ThemePreset {
+        id: "sea",
+        label: "Морские",
+        query: "sea creature art",
+        terms: &[
+            "sea",
+            "ocean",
+            "marine",
+            "fish",
+            "shark",
+            "whale",
+            "octopus",
+            "squid",
+            "jellyfish",
+            "coral",
+            "turtle",
+            "dolphin",
+            "seal",
+            "crab",
+            "aquatic",
+            "underwater",
+            "mermaid",
+            "seahorse",
+            "ray",
+        ],
+        exclude: LANDSCAPE_EXCLUDE,
+    },
+    ThemePreset {
+        id: "nature",
+        label: "Природа",
+        query: "botanical illustration",
+        terms: &[
+            "plant",
+            "plants",
+            "botanical",
+            "flower",
+            "flowers",
+            "leaf",
+            "leaves",
+            "mushroom",
+            "tree",
+            "floral",
+            "garden",
+            "fern",
+            "herb",
+            "nature",
+            "blossom",
+            "petal",
+            "branch",
+        ],
+        exclude: &[
+            "cityscape",
+            "building",
+            "architecture",
+            "street",
+            "car",
+            "portrait",
+            "people",
+            "animal",
+            "animals",
+            "bird",
+            "cat",
+            "dog",
+        ],
+    },
+];
+
+pub fn theme_count() -> usize {
+    THEMES.len()
+}
+
+pub fn theme_by_index(index: usize) -> &'static ThemePreset {
+    THEMES.get(index).unwrap_or(&THEMES[0])
+}
+
+/// Перевод частых русских слов окраса/тематики в английские термины для Openverse.
+fn translate_word(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "рыжий" | "рыжая" | "рыжее" | "рыжие" | "рыжего" | "рыжей" | "рыжим" | "рыжих" | "рыж" => {
+            "ginger"
+        }
+        "красный" | "красная" | "красное" | "красные" | "красного" | "красной" => {
+            "red"
+        }
+        "оранжевый" | "оранжевая" | "оранжевое" | "оранжевые" | "оранжевого" => {
+            "orange"
+        }
+        "жёлтый" | "желтый" | "жёлтая" | "желтая" | "жёлтое" | "желтое" | "жёлтые" | "желтые" => {
+            "yellow"
+        }
+        "зелёный" | "зеленый" | "зелёная" | "зеленая" | "зелёное" | "зеленое" | "зелёные"
+        | "зеленые" => "green",
+        "голубой" | "голубая" | "голубое" | "голубые" | "бирюзовый" | "бирюзовая" | "бирюзовое"
+        | "бирюзовые" => "turquoise",
+        "синий" | "синяя" | "синее" | "синие" | "синего" => "blue",
+        "фиолетовый" | "фиолетовая" | "фиолетовое" | "фиолетовые" | "фиолетового" => {
+            "purple"
+        }
+        "розовый" | "розовая" | "розовое" | "розовые" | "розового" => {
+            "pink"
+        }
+        "коричневый" | "коричневая" | "коричневое" | "коричневые" | "коричневого" => {
+            "brown"
+        }
+        "чёрный" | "черный" | "чёрная" | "черная" | "чёрное" | "черное" | "чёрные" | "черные" => {
+            "black"
+        }
+        "белый" | "белая" | "белое" | "белые" | "белого" => "white",
+        "серый" | "серая" | "серое" | "серые" | "серого" => "gray",
+        "бежевый" | "бежевая" | "бежевое" | "бежевые" => "beige",
+        "золотой" | "золотая" | "золотое" | "золотые" | "золотистый" | "золотистая" => {
+            "golden"
+        }
+        "серебряный" | "серебряная" | "серебристая" | "серебристый" => {
+            "silver"
+        }
+        "шерсть" | "шерсти" | "шерстью" | "мех" | "меха" | "мехом" | "меховой" | "пушистый"
+        | "пушистая" => "fur",
+        "оперение" | "оперения" | "перья" | "перо" | "перьев" | "крылья" | "крыло" => {
+            "feathers"
+        }
+        "окрас" | "расцветка" | "расцветки" | "цвет" | "цвета" | "цветной" => {
+            "color"
+        }
+        "кошка" | "кошки" | "кошек" | "кошкам" | "кот" | "коты" | "кота" | "котов" | "котик"
+        | "котики" => "cat",
+        "собака" | "собаки" | "собак" | "пёс" | "пес" | "псы" | "щенок" | "щенки" => {
+            "dog"
+        }
+        "лиса" | "лисы" | "лис" | "лисий" | "лисица" | "лисицы" => {
+            "fox"
+        }
+        "волк" | "волка" | "волки" | "волков" | "волчица" => "wolf",
+        "дракон" | "драконы" | "драконов" | "дракончик" => "dragon",
+        "птица" | "птицы" | "птиц" | "птичка" | "птички" | "птенец" | "птенцы" => {
+            "bird"
+        }
+        "персонаж" | "персонажи" | "персонажей" | "герой" | "герои" | "героиня" => {
+            "character"
+        }
+        "арт"
+        | "арты"
+        | "арта"
+        | "артов"
+        | "иллюстрация"
+        | "иллюстрации"
+        | "рисунок"
+        | "рисунки" => "art",
+        "фурри" | "антропоморф" | "антропоморфы" | "антро" => {
+            "furry"
+        }
+        "насекомое" | "насекомые" | "жук" | "жуки" | "бабочка" | "бабочки" => {
+            "insect"
+        }
+        "морской" | "морские" | "морская" | "океан" | "океана" | "подводный" | "подводные" => {
+            "sea"
+        }
+        "природа" | "растение" | "растения" | "цветок" | "цветы" | "цветов" | "лист" | "листья" => {
+            "botanical"
+        }
+        "лес" | "леса" | "лесной" | "туман" | "тумана" | "ночь" | "ночной" | "ночная" => {
+            "forest"
+        }
+        "огонь" | "огня" | "пламя" | "вода" | "воды" | "снег" | "снега" | "лёд" | "лед" => {
+            "fire"
+        }
+        "небо" | "неба" | "закат" | "заката" | "рассвет" | "рассвета" => {
+            "sky"
+        }
+        _ => return None,
+    })
+}
+
+/// Нормализует ключевые слова: переводит известные русские слова в английские,
+/// латиницу оставляет как есть, лишние знаки препинания убирает.
+pub fn normalize_keywords(keywords: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in keywords.split(|c: char| c.is_whitespace() || c == ',') {
+        let w = raw
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+            .to_lowercase();
+        if w.is_empty() {
+            continue;
+        }
+        let word = translate_word(&w).map(str::to_string).unwrap_or(w);
+        if !out.contains(&word) {
+            out.push(word);
+        }
+    }
+    out.join(" ")
+}
+
+fn palette_color_words(colors: &[Rgb], limit: usize) -> Vec<&'static str> {
+    let mut words: Vec<&str> = Vec::new();
+    for &c in colors {
+        let w = color_word(c);
+        if !words.contains(&w) {
+            words.push(w);
+        }
+        if words.len() == limit {
+            break;
+        }
+    }
+    words
+}
+
+/// Итоговый текстовый запрос для выбранной темы и источника.
+/// Для темы «Все» сохраняется прежняя логика (цвета палитры + ключевые слова).
+/// Для тематических пресетов цвет передаётся через ранжирование по палитре,
+/// а запрос строится из тематических слов + ключевых слов пользователя,
+/// чтобы не сужать выдачу до «sunset» и подобных общих сюжетов.
+pub fn build_search_query(
+    colors: &[Rgb],
+    keywords: &str,
+    theme_index: usize,
+    pinterest: bool,
+) -> String {
+    fn push_unique(parts: &mut Vec<String>, text: &str) {
+        for w in text.split_whitespace() {
+            if !w.is_empty() && !parts.iter().any(|p| p == w) {
+                parts.push(w.to_string());
+            }
+        }
+    }
+    let kw = normalize_keywords(keywords);
+    let mut parts: Vec<String> = Vec::new();
+    if theme_index == 0 {
+        for w in palette_color_words(colors, 3) {
+            push_unique(&mut parts, w);
+        }
+    } else {
+        let theme = theme_by_index(theme_index);
+        push_unique(&mut parts, theme.query);
+        if pinterest {
+            for w in palette_color_words(colors, 2) {
+                push_unique(&mut parts, w);
+            }
+        }
+    }
+    push_unique(&mut parts, &kw);
+    parts.join(" ")
+}
+
+/// Оценка соответствия результата теме по названию, тегам и источнику.
+/// Возвращает (0..100, показанные теги). Отрицательные слова (закат/пейзаж/город)
+/// снижают оценку, поэтому общие пейзажи не вытесняют референсы окраса.
+pub fn theme_match(
+    theme_index: usize,
+    title: &str,
+    tags: &[String],
+    author: &str,
+) -> (u8, Vec<String>) {
+    let theme = theme_by_index(theme_index);
+    if theme_index == 0 {
+        return (0, tags.iter().take(4).cloned().collect());
+    }
+    let hay_title = title.to_lowercase();
+    let hay_tags: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
+    let hay_all = format!(
+        "{} {} {}",
+        hay_title,
+        hay_tags.join(" "),
+        author.to_lowercase()
+    );
+    let count_hits = |words: &[&str], hay: &str| -> usize {
+        words
+            .iter()
+            .filter(|term| {
+                let term = term.to_lowercase();
+                hay.split(|c: char| !c.is_alphanumeric() && c != '-')
+                    .any(|w| w == term)
+            })
+            .count()
+    };
+    let pos = count_hits(theme.terms, &hay_all);
+    let neg = count_hits(theme.exclude, &hay_all);
+    let pos_score = (pos.min(3) as f32 / 3.0 * 100.0) as i32;
+    let penalty = (neg.min(2) * 25) as i32;
+    let relevance = (pos_score - penalty).clamp(0, 100) as u8;
+    let mut shown: Vec<String> = Vec::new();
+    for (orig, low) in tags.iter().zip(hay_tags.iter()) {
+        if theme.terms.iter().any(|t| {
+            low.split(|c: char| !c.is_alphanumeric() && c != '-')
+                .any(|w| w == t.to_lowercase())
+        }) {
+            shown.push(orig.clone());
+        }
+        if shown.len() == 4 {
+            break;
+        }
+    }
+    if shown.is_empty() {
+        shown = tags.iter().take(3).cloned().collect();
+    }
+    (relevance, shown)
+}
+
+/// Проставляет тематическую оценку и отбрасывает результаты без тематических совпадений.
+pub fn prepare_themed_hits(hits: &mut Vec<SearchHit>, theme_index: usize) -> usize {
+    let mut matched = 0;
+    for hit in hits.iter_mut() {
+        let (score, tags) = theme_match(theme_index, &hit.title, &hit.tags, &hit.author);
+        hit.theme = theme_by_index(theme_index).label.to_string();
+        hit.theme_score = score;
+        if theme_index != 0 {
+            // Показываем именно совпавшие с темой теги, а не первые попавшиеся.
+            hit.tags = tags;
+        }
+        if score > 0 {
+            matched += 1;
+        }
+    }
+    if theme_index != 0 {
+        hits.retain(|h| h.theme_score > 0);
+    } else {
+        matched = hits.len();
+    }
+    matched
+}
+
+/// Итоговая оценка: для темы 65% палитра + 35% тема, для «Все» — только палитра.
+pub fn combined_rank(palette_score: u8, theme_score: u8, theme_index: usize) -> u8 {
+    let rank = if theme_index == 0 {
+        palette_score as f32
+    } else {
+        palette_score as f32 * 0.65 + theme_score as f32 * 0.35
+    };
+    rank.round().clamp(1.0, 100.0) as u8
+}
+
+/// Итоговое ранжирование списка результатов (используется в тестах и как эталон).
+#[cfg(test)]
+pub fn apply_final_ranking(hits: &mut [SearchHit], theme_index: usize) {
+    for hit in hits.iter_mut() {
+        hit.rank_score = combined_rank(hit.score, hit.theme_score, theme_index);
+    }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.rank_score));
 }
 
 fn agent(timeout_secs: u64) -> ureq::Agent {
@@ -143,10 +748,10 @@ fn encode_query(s: &str) -> String {
     out
 }
 
-pub fn search_url(colors: &[Rgb], keywords: &str, page_size: usize) -> String {
+pub fn search_url(colors: &[Rgb], keywords: &str, theme_index: usize, page_size: usize) -> String {
     format!(
         "{OPENVERSE_SEARCH}?q={}&page_size={}&mature=false&license_type=commercial,modification",
-        encode_query(&build_query(colors, keywords)),
+        encode_query(&build_search_query(colors, keywords, theme_index, false)),
         page_size.clamp(1, 20)
     )
 }
@@ -218,6 +823,14 @@ pub fn parse_openverse(body: &str) -> Result<(Vec<SearchHit>, u64)> {
         let attribution = item.attribution.unwrap_or_else(|| {
             format!("«{title}» — {author}, {license_text}, источник: {landing}")
         });
+        let tags: Vec<String> = item
+            .tags
+            .into_iter()
+            .filter_map(|t| t.name)
+            .map(|t| clean_text(&t))
+            .filter(|t| !t.is_empty())
+            .take(12)
+            .collect();
         hits.push(SearchHit {
             id: item.id,
             title,
@@ -231,34 +844,53 @@ pub fn parse_openverse(body: &str) -> Result<(Vec<SearchHit>, u64)> {
             attribution: clean_text(&attribution),
             score: 0,
             palette: Vec::new(),
+            tags,
+            theme: String::new(),
+            theme_score: 0,
+            rank_score: 0,
         });
     }
     Ok((hits, r.result_count.unwrap_or(0)))
 }
 
-pub fn fetch_openverse(colors: &[Rgb], keywords: &str) -> Result<(Vec<SearchHit>, u64)> {
-    let url = search_url(colors, keywords, 12);
-    let r = agent(25)
-        .get(&url)
-        .header("Accept", "application/json")
-        .call()
-        .map_err(|_| {
-            anyhow::anyhow!("нет связи с Openverse. Проверьте подключение к интернету.")
-        })?;
-    let status = r.status().as_u16();
-    if status == 429 {
-        bail!("Openverse временно ограничил частоту запросов. Попробуйте через минуту.");
+pub fn fetch_openverse(
+    colors: &[Rgb],
+    keywords: &str,
+    theme_index: usize,
+) -> Result<(Vec<SearchHit>, u64)> {
+    let fetch = |query_url: String| -> Result<(Vec<SearchHit>, u64)> {
+        let r = agent(25)
+            .get(&query_url)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|_| {
+                anyhow::anyhow!("нет связи с Openverse. Проверьте подключение к интернету.")
+            })?;
+        let status = r.status().as_u16();
+        if status == 429 {
+            bail!(
+                "Openverse ограничил частоту запросов (анонимный лимит — 10 поисков в день). Попробуйте позже или выберите другую тему/ключевые слова."
+            );
+        }
+        if status != 200 {
+            bail!("Openverse вернул ошибку {status}");
+        }
+        let mut body = String::new();
+        r.into_body()
+            .into_reader()
+            .take(MAX_RESPONSE)
+            .read_to_string(&mut body)
+            .context("Не удалось прочитать ответ Openverse")?;
+        parse_openverse(&body)
+    };
+    let mut result = fetch(search_url(colors, keywords, theme_index, 16))?;
+    // Если тематический запрос с пользовательскими словами не дал ничего,
+    // пробуем один раз более широкий запрос только по теме (без лишних слов).
+    if result.0.is_empty() && theme_index != 0 && !normalize_keywords(keywords).is_empty() {
+        let theme = theme_by_index(theme_index);
+        result = fetch(search_url(colors, theme.query, theme_index, 16))?;
     }
-    if status != 200 {
-        bail!("Openverse вернул ошибку {status}");
-    }
-    let mut body = String::new();
-    r.into_body()
-        .into_reader()
-        .take(MAX_RESPONSE)
-        .read_to_string(&mut body)
-        .context("Не удалось прочитать ответ Openverse")?;
-    parse_openverse(&body)
+    Ok(result)
 }
 
 /// Скачивает байты по http(s)-ссылке с ограничением размера.
@@ -462,10 +1094,433 @@ pub fn parse_pinterest(body: &str) -> Result<(Vec<SearchHit>, u64)> {
             attribution: format!("Pinterest Pin {id}: {landing}"),
             score: 0,
             palette: Vec::new(),
+            tags: Vec::new(),
+            theme: String::new(),
+            theme_score: 0,
+            rank_score: 0,
         });
     }
     let count = hits.len() as u64;
     Ok((hits, count))
+}
+
+// ---------------------------------------------------------------------------
+// Резервный источник: Wikimedia Commons API (без ключей; свободные лицензии).
+// Используется, когда Openverse исчерпал анонимный дневной лимит поиска (10/день)
+// или не дал результатов; результаты так же ранжируются по теме и палитре.
+// ---------------------------------------------------------------------------
+
+const COMMONS_API: &str = "https://commons.wikimedia.org/w/api.php";
+
+#[derive(Debug)]
+pub struct FetchOutcome {
+    pub hits: Vec<SearchHit>,
+    pub total: u64,
+    /// Название фактически использованного источника для интерфейса.
+    pub provider: String,
+    /// Пояснение, если сработал резервный источник.
+    pub note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CommonsResponse {
+    #[serde(default)]
+    query: Option<CommonsQuery>,
+    #[serde(default)]
+    error: Option<CommonsError>,
+}
+
+#[derive(Deserialize)]
+struct CommonsError {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    info: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CommonsQuery {
+    #[serde(default)]
+    pages: std::collections::HashMap<String, CommonsPage>,
+}
+
+#[derive(Deserialize)]
+struct CommonsPage {
+    #[serde(default)]
+    index: i32,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    imageinfo: Vec<CommonsImageInfo>,
+}
+
+#[derive(Deserialize)]
+struct CommonsImageInfo {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    thumburl: Option<String>,
+    #[serde(default)]
+    descriptionurl: Option<String>,
+    #[serde(default)]
+    mime: Option<String>,
+    #[serde(default)]
+    extmetadata: Option<std::collections::HashMap<String, serde_json::Value>>,
+}
+
+fn meta_value(
+    ext: &Option<std::collections::HashMap<String, serde_json::Value>>,
+    key: &str,
+) -> String {
+    ext.as_ref()
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.get("value"))
+        .map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+fn strip_html(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    clean_text(
+        &out.replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " "),
+    )
+}
+
+fn parse_wikimedia(body: &str) -> Result<(Vec<SearchHit>, u64)> {
+    let r: CommonsResponse =
+        serde_json::from_str(body).context("Не удалось разобрать ответ Wikimedia Commons")?;
+    let Some(q) = r.query else {
+        if let Some(err) = r.error {
+            let code = err.code.unwrap_or_default();
+            let info = err.info.unwrap_or_default();
+            if code.contains("too-busy") || info.to_lowercase().contains("too busy") {
+                bail!("поиск временно перегружен, повторите позже или выберите другую тему");
+            }
+            bail!("ошибка API: {}", if info.is_empty() { code } else { info });
+        }
+        return Ok((Vec::new(), 0));
+    };
+    let mut pages: Vec<CommonsPage> = q.pages.into_values().collect();
+    pages.sort_by_key(|p| p.index);
+    let total = pages.len() as u64;
+    let mut hits = Vec::new();
+    for page in pages {
+        let Some(info) = page.imageinfo.into_iter().next() else {
+            continue;
+        };
+        let mime = info.mime.unwrap_or_default().to_ascii_lowercase();
+        if !matches!(
+            mime.as_str(),
+            "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+        ) {
+            continue;
+        }
+        let license = strip_html(&meta_value(&info.extmetadata, "LicenseShortName"));
+        let lic_low = license.to_lowercase();
+        if lic_low.contains("nc")
+            || lic_low.contains("nd")
+            || lic_low.contains("noncommercial")
+            || lic_low.contains("noderiv")
+        {
+            continue;
+        }
+        let image_url = info.url.filter(|u| is_http_url(u));
+        let (Some(image_url), Some(thumb_url), Some(landing)) = (
+            image_url.clone(),
+            info.thumburl
+                .filter(|u| is_http_url(u))
+                .or_else(|| image_url.clone()),
+            info.descriptionurl.filter(|u| is_http_url(u)),
+        ) else {
+            continue;
+        };
+        let raw_title = page.title.unwrap_or_default();
+        let title = raw_title
+            .trim_start_matches("File:")
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(&raw_title)
+            .replace('_', " ");
+        let title = shorten(&title, 64);
+        let title = if title.is_empty() {
+            "Без названия".to_string()
+        } else {
+            title
+        };
+        let author_raw = strip_html(&meta_value(&info.extmetadata, "Artist"));
+        let author = if author_raw.is_empty() {
+            "Неизвестный автор".to_string()
+        } else {
+            shorten(&author_raw, 80)
+        };
+        let license = if license.is_empty() {
+            "Wikimedia Commons (свободная лицензия)".to_string()
+        } else {
+            license
+        };
+        let cats = strip_html(&meta_value(&info.extmetadata, "Categories"));
+        let mut tags: Vec<String> = cats
+            .split('|')
+            .map(|c| c.trim().trim_start_matches("Category:").to_string())
+            .filter(|c| !c.is_empty())
+            .take(12)
+            .collect();
+        if tags.is_empty() {
+            let desc = strip_html(&meta_value(&info.extmetadata, "ImageDescription"));
+            tags = desc
+                .split(|c: char| !c.is_alphanumeric() && c != '-')
+                .filter(|w| w.len() > 2)
+                .take(8)
+                .map(str::to_string)
+                .collect();
+        }
+        let license_url = meta_value(&info.extmetadata, "LicenseUrl");
+        hits.push(SearchHit {
+            id: format!("commons-{}", title),
+            title,
+            author,
+            license,
+            license_url,
+            source: "Wikimedia Commons".to_string(),
+            landing_url: landing,
+            image_url,
+            thumbnail_url: thumb_url,
+            attribution: "Wikimedia Commons (свободная лицензия); подробности на странице файла"
+                .to_string(),
+            score: 0,
+            palette: Vec::new(),
+            tags,
+            theme: String::new(),
+            theme_score: 0,
+            rank_score: 0,
+        });
+    }
+    Ok((hits, total))
+}
+
+/// Надёжный резерв Wikimedia Commons без поискового индекса: файлы из тематической категории.
+fn fetch_commons_category(category: &str) -> Result<(Vec<SearchHit>, u64)> {
+    let title = format!("Category:{category}");
+    let url = format!(
+        "{COMMONS_API}?action=query&format=json&generator=categorymembers&gcmtitle={}&gcmtype=file&gcmlimit=16&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiurlwidth=480&origin=*",
+        encode_query(&title)
+    );
+    let r = agent(25)
+        .get(&url)
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|_| anyhow::anyhow!("нет связи с Wikimedia Commons"))?;
+    let status = r.status().as_u16();
+    if status != 200 {
+        bail!("Wikimedia Commons вернул ошибку {status}");
+    }
+    let mut body = String::new();
+    r.into_body()
+        .into_reader()
+        .take(MAX_RESPONSE)
+        .read_to_string(&mut body)
+        .context("Не удалось прочитать ответ Wikimedia Commons")?;
+    parse_wikimedia(&body)
+}
+
+fn commons_category_for(theme_id: &str) -> Option<&'static str> {
+    Some(match theme_id {
+        "animals" => "Animal_art",
+        "characters" => "Character_design",
+        "art" => "Digital_art",
+        "birds" => "Birds_in_art",
+        "cats" => "Cats_in_art",
+        "dogs" => "Dogs_in_art",
+        "dragons" => "Dragons_in_art",
+        "furry" => "Furry_art",
+        "insects" => "Insects_in_art",
+        "sea" => "Marine_animals_in_art",
+        "nature" => "Botanical_illustrations",
+        _ => return None,
+    })
+}
+
+fn fetch_wikimedia(
+    colors: &[Rgb],
+    keywords: &str,
+    theme_index: usize,
+) -> Result<(Vec<SearchHit>, u64)> {
+    let fetch = |query: &str| -> Result<(Vec<SearchHit>, u64)> {
+        let q = format!("{} filetype:bitmap", query.trim());
+        let url = format!(
+            "{COMMONS_API}?action=query&format=json&generator=search&gsrsearch={}&gsrnamespace=6&gsrlimit=16&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiurlwidth=480&origin=*",
+            encode_query(&q)
+        );
+        let r = agent(25)
+            .get(&url)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|_| anyhow::anyhow!("нет связи с Wikimedia Commons"))?;
+        let status = r.status().as_u16();
+        if status == 429 {
+            bail!("Wikimedia Commons временно ограничил частоту запросов");
+        }
+        if status != 200 {
+            bail!("Wikimedia Commons вернул ошибку {status}");
+        }
+        let mut body = String::new();
+        r.into_body()
+            .into_reader()
+            .take(MAX_RESPONSE)
+            .read_to_string(&mut body)
+            .context("Не удалось прочитать ответ Wikimedia Commons")?;
+        parse_wikimedia(&body)
+    };
+    let theme = theme_by_index(theme_index);
+    let kw = normalize_keywords(keywords);
+    let join = |base: &str| {
+        let mut q = base.to_string();
+        if !kw.is_empty() {
+            q.push(' ');
+            q.push_str(&kw);
+        }
+        q
+    };
+    if theme_index == 0 {
+        let base = palette_color_words(colors, 2).join(" ");
+        return fetch(&join(&base));
+    }
+    // Пробуем несколько тематических запросов по очереди: узкий художественный,
+    // широкий термин и запасной близкий запрос. Временная перегрузка одного
+    // запроса Wikimedia не должна обрывать весь резервный поиск.
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push = |q: String| {
+        if !q.trim().is_empty() && !candidates.iter().any(|c| c == &q) {
+            candidates.push(q);
+        }
+    };
+    push(join(theme.query));
+    let base_word = match theme.id {
+        "animals" => "animal",
+        "characters" => "character",
+        "art" => "digital art",
+        "birds" => "bird",
+        "cats" => "cat",
+        "dogs" => "dog",
+        "dragons" => "dragon",
+        "furry" => "anthropomorphic",
+        "insects" => "insect",
+        "sea" => "sea life",
+        "nature" => "botanical",
+        _ => theme.query,
+    };
+    push(join(base_word));
+    let alt = match theme.id {
+        "characters" | "furry" => Some("fantasy art"),
+        "art" => Some("fantasy art"),
+        "cats" => Some("cat painting"),
+        "dogs" => Some("dog painting"),
+        "nature" => Some("flower painting"),
+        "sea" => Some("marine life"),
+        _ => None,
+    };
+    if let Some(alt) = alt {
+        push(join(alt));
+    }
+    if !kw.is_empty() {
+        // Если с пользовательскими словами ничего не нашлось — пробуем без них.
+        push(theme.query.to_string());
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut empty_result = (Vec::new(), 0);
+    for q in candidates {
+        match fetch(&q) {
+            Ok((hits, total)) if !hits.is_empty() => return Ok((hits, total)),
+            Ok((hits, total)) => empty_result = (hits, total),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if let Some(cat) = commons_category_for(theme.id) {
+        match fetch_commons_category(cat) {
+            Ok((hits, total)) if !hits.is_empty() => return Ok((hits, total)),
+            Ok(_) => {}
+            Err(e) => {
+                if last_err.is_none() {
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        Err(e)
+    } else {
+        Ok(empty_result)
+    }
+}
+
+/// Поиск через Openverse с автоматическим резервом Wikimedia Commons
+/// (Openverse ограничивает анонимный поиск 10 запросами в день).
+pub fn fetch_openverse_with_fallback(
+    colors: &[Rgb],
+    keywords: &str,
+    theme_index: usize,
+) -> Result<FetchOutcome> {
+    match fetch_openverse(colors, keywords, theme_index) {
+        Ok((hits, total)) if !hits.is_empty() => Ok(FetchOutcome {
+            hits,
+            total,
+            provider: "Openverse".to_string(),
+            note: None,
+        }),
+        Ok((_, total)) => match fetch_wikimedia(colors, keywords, theme_index) {
+            Ok((wh, wt)) if !wh.is_empty() => Ok(FetchOutcome {
+                hits: wh,
+                total: wt,
+                provider: "Wikimedia Commons".to_string(),
+                note: Some(format!(
+                    "Openverse не дал результатов (совпадений: {total}); показан резерв — Wikimedia Commons."
+                )),
+            }),
+            _ => Ok(FetchOutcome {
+                hits: Vec::new(),
+                total,
+                provider: "Openverse".to_string(),
+                note: None,
+            }),
+        },
+        Err(e) if e.to_string().contains("ограничил частоту") => {
+            match fetch_wikimedia(colors, keywords, theme_index) {
+                Ok((wh, wt)) if !wh.is_empty() => Ok(FetchOutcome {
+                    hits: wh,
+                    total: wt,
+                    provider: "Wikimedia Commons".to_string(),
+                    note: Some(
+                        "Openverse исчерпал анонимный дневной лимит запросов — показан резерв Wikimedia Commons; попробуйте Openverse завтра или получите ключ API."
+                            .to_string(),
+                    ),
+                }),
+                Ok((_, total)) => Err(anyhow::anyhow!(
+                    "{e} Резерв Wikimedia Commons не дал результатов (получено {total})."
+                )),
+                Err(we) => Err(anyhow::anyhow!(
+                    "{e} Резерв Wikimedia Commons: {we:#}"
+                )),
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Официальный поиск Pinterest по ключевым словам/цветам палитры.
@@ -474,14 +1529,15 @@ pub fn fetch_pinterest(
     token: &str,
     colors: &[Rgb],
     keywords: &str,
+    theme_index: usize,
 ) -> Result<(Vec<SearchHit>, u64)> {
     let token = token.trim();
     if token.is_empty() {
         bail!("Не задан токен Pinterest API");
     }
     let url = format!(
-        "https://api.pinterest.com/v5/search/pins?query={}&page_size=12",
-        encode_query(&build_query(colors, keywords))
+        "https://api.pinterest.com/v5/search/pins?query={}&page_size=16",
+        encode_query(&build_search_query(colors, keywords, theme_index, true))
     );
     let r = agent(25)
         .get(&url)
@@ -530,11 +1586,121 @@ mod tests {
         assert_eq!(color_word(cs[2]), "blue");
         let q = build_query(&cs, "лес туман");
         assert_eq!(q, "red green blue лес туман");
-        let url = search_url(&cs, "лес", 12);
-        assert!(url.contains("q=red+green+blue+%D0%BB%D0%B5%D1%81"));
+        let url = search_url(&cs, "лес", 0, 12);
+        assert!(url.contains("q=red+green+blue+forest"));
         assert!(url.contains("license_type=commercial,modification"));
         let pin = pinterest_search_url(&cs, "");
         assert!(pin.starts_with("https://www.pinterest.com/search/pins/?q=red+green+blue"));
+    }
+
+    #[test]
+    fn theme_queries_use_subject_terms_and_translate_russian_keywords() {
+        assert!(THEMES.len() >= 10);
+        let labels: Vec<&str> = THEMES.iter().map(|t| t.label).collect();
+        for expected in [
+            "Все",
+            "Животные",
+            "Персонажи",
+            "Арты",
+            "Птицы",
+            "Кошки",
+            "Собаки",
+            "Драконы",
+            "Фурри",
+            "Насекомые",
+            "Морские",
+            "Природа",
+        ] {
+            assert!(labels.contains(&expected), "missing theme {expected}");
+        }
+        let cs = sample_colors();
+        let animals = THEMES.iter().position(|t| t.id == "animals").unwrap();
+        let q = build_search_query(&cs, "рыжий лиса", animals, false);
+        assert_eq!(q, "animal art ginger fox");
+        assert!(
+            !q.contains("red green blue"),
+            "theme query should not be diluted by color words: {q}"
+        );
+        let q_pin = build_search_query(&cs, "рыжий лиса", animals, true);
+        assert_eq!(q_pin, "animal art red green ginger fox");
+        let cats = THEMES.iter().position(|t| t.id == "cats").unwrap();
+        let url = search_url(&cs, "кошка шерсть", cats, 16);
+        assert!(url.contains("q=cat+art+fur"));
+        assert!(url.contains("page_size=16"));
+        let all = build_search_query(&cs, "", 0, false);
+        assert_eq!(all, "red green blue");
+        assert_eq!(
+            normalize_keywords("Оранжевый, Кот  чёрный"),
+            "orange cat black"
+        );
+    }
+
+    #[test]
+    fn theme_ranking_filters_landscapes_and_explains_match() {
+        let animals = THEMES.iter().position(|t| t.id == "animals").unwrap();
+        let (animal_score, shown) = theme_match(
+            animals,
+            "Red fox portrait",
+            &[
+                "animal".into(),
+                "fox".into(),
+                "wildlife".into(),
+                "art".into(),
+            ],
+            "Ann",
+        );
+        assert!(animal_score >= 90, "animal score {animal_score}");
+        assert!(shown.iter().any(|t| t == "fox"));
+        let (sunset_score, _) = theme_match(
+            animals,
+            "Sunset over the mountains",
+            &["sunset".into(), "landscape".into(), "sky".into()],
+            "Bob",
+        );
+        assert_eq!(sunset_score, 0);
+
+        let make = |title: &str, tags: &[&str], palette: Vec<Rgb>| SearchHit {
+            id: title.into(),
+            title: title.into(),
+            author: "A".into(),
+            license: "CC BY 4.0".into(),
+            license_url: String::new(),
+            source: "flickr".into(),
+            landing_url: "https://example.org/p".into(),
+            image_url: "https://example.org/i.jpg".into(),
+            thumbnail_url: "https://example.org/t.jpg".into(),
+            attribution: String::new(),
+            score: 0,
+            palette,
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            theme: String::new(),
+            theme_score: 0,
+            rank_score: 0,
+        };
+        let target = sample_colors();
+        let mut hits = vec![
+            make("Sunset mountains", &["sunset", "landscape"], target.clone()),
+            make(
+                "Red fox illustration",
+                &["animal", "fox", "art"],
+                target.clone(),
+            ),
+            make(
+                "Blue bird painting",
+                &["bird", "animal", "art"],
+                vec![Rgb::new(40, 90, 230), Rgb::new(60, 60, 120)],
+            ),
+        ];
+        assert_eq!(prepare_themed_hits(&mut hits, animals), 2);
+        assert!(!hits.iter().any(|h| h.title.starts_with("Sunset")));
+        for h in hits.iter_mut() {
+            h.score = score_match(&target, &h.palette);
+        }
+        apply_final_ranking(&mut hits, animals);
+        // У рыжей лисы палитра совпадает лучше, она должна быть первой.
+        assert_eq!(hits[0].title, "Red fox illustration");
+        assert!(hits[0].rank_score >= hits[1].rank_score);
+        assert!(hits.iter().all(|h| h.theme_score > 0));
     }
 
     #[test]
@@ -596,6 +1762,33 @@ mod tests {
         assert_eq!(hit.landing_url, "https://www.pinterest.com/pin/123456789/");
         assert_eq!(hit.source, "Pinterest");
         assert_eq!(hit.license, "Pinterest API");
+    }
+
+    #[test]
+    fn parses_wikimedia_commons_and_filters_nonfree_and_nonbitmap() {
+        let body = r#"{
+            "query": {
+                "pages": {
+                    "2": {"index": 2, "title": "File:Bad NC.svg", "imageinfo": [{"url":"https://upload.wikimedia.org/a.svg","thumburl":"https://upload.wikimedia.org/a.png","descriptionurl":"https://commons.wikimedia.org/wiki/File:Bad_NC.svg","mime":"image/svg+xml","extmetadata":{"LicenseShortName":{"value":"CC BY-NC 4.0"}}}]},
+                    "1": {"index": 1, "title": "File:Red fox illustration.jpg", "imageinfo": [{"url":"https://upload.wikimedia.org/fox.jpg","thumburl":"https://upload.wikimedia.org/fox_thumb.jpg","descriptionurl":"https://commons.wikimedia.org/wiki/File:Red_fox_illustration.jpg","mime":"image/jpeg","extmetadata":{"LicenseShortName":{"value":"CC BY-SA 4.0"},"Artist":{"value":"<a href=\"x\">Ann</a>"},"Categories":{"value":"Foxes|Animal art|Red"}}}]},
+                    "3": {"index": 3, "title": "File:No thumb.jpg", "imageinfo": [{"url":"https://upload.wikimedia.org/nothumb.jpg","descriptionurl":"https://commons.wikimedia.org/wiki/File:No_thumb.jpg","mime":"image/jpeg","extmetadata":{"LicenseShortName":{"value":"CC0"}}}]}
+                }
+            }
+        }"#;
+        let (hits, total) = parse_wikimedia(body).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(hits.len(), 2);
+        let fox = hits.iter().find(|h| h.title.contains("Red fox")).unwrap();
+        assert_eq!(fox.source, "Wikimedia Commons");
+        assert_eq!(fox.author, "Ann");
+        assert_eq!(fox.license, "CC BY-SA 4.0");
+        assert_eq!(fox.image_url, "https://upload.wikimedia.org/fox.jpg");
+        assert_eq!(
+            fox.thumbnail_url,
+            "https://upload.wikimedia.org/fox_thumb.jpg"
+        );
+        assert!(fox.tags.contains(&"Animal art".to_string()));
+        assert!(!hits.iter().any(|h| h.title.contains("Bad NC")));
     }
 
     #[test]

@@ -7,7 +7,8 @@ export struct Swatch {
 export struct PaletteRow { name: string, colors: [Swatch] }
 
 export struct RefCard {
-    idx: int, title: string, author: string, license: string, score: int, thumb: image, palette: [Swatch],
+    idx: int, title: string, author: string, license: string, score: int,
+    theme: string, theme_score: int, thumb: image, palette: [Swatch],
 }
 
 global Theme {
@@ -128,23 +129,26 @@ component RefCardView inherits Rectangle {
     border-width: root.selected ? 2px : 1px;
     border-color: root.selected ? Theme.accent : rgba(255, 255, 255, 0.07);
     HorizontalLayout {
-        padding: 8px; spacing: 10px;
+        padding: 6px; spacing: 9px;
         VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 110px; height: 78px; border-radius: 8px;
+                width: 104px; height: 66px; border-radius: 8px;
                 background: #101114;
                 clip: true;
                 Image { width: 100%; height: 100%; source: root.card.thumb; image-fit: cover; }
             }
         }
         VerticalLayout {
-            vertical-stretch: 1; alignment: start; spacing: 2px;
-            Label { text: root.card.title; font-weight: 600; font-size: 13px; }
-            Hint { text: root.card.author; font-size: 11px; }
-            Hint { text: "Совпадение " + root.card.score + "% · " + root.card.license; font-size: 11px; color: Theme.accent; }
+            vertical-stretch: 1; alignment: start; spacing: 1px;
+            Label { text: root.card.title; font-weight: 600; font-size: 12px; }
+            Hint { text: root.card.author; font-size: 10px; }
+            Hint {
+                text: root.card.score + "% палитра" + (root.card.theme_score > 0 ? " · тема " + root.card.theme_score + "%" : " · " + root.card.license);
+                font-size: 11px; color: Theme.accent;
+            }
             Rectangle { vertical-stretch: 1; }
-            Strip { colors: root.card.palette; height: 12px; }
+            Strip { colors: root.card.palette; height: 11px; }
         }
     }
     Hit { label: "Открыть референс " + root.card.title; clicked => { root.clicked(); } }
@@ -319,6 +323,9 @@ export component AppWindow inherits Window {
     in property <string> ref-link;
     in property <[Swatch]> ref-palette;
     in property <int> ref-score;
+    in property <string> ref-reason;
+    in property <string> ref-theme;
+    in-out property <int> search-theme: 1;
     in-out property <int> search-source: 0;
     in-out property <string> pinterest-token;
     in property <bool> pinterest-has-token;
@@ -351,6 +358,7 @@ export component AppWindow inherits Window {
     callback open-ref-source();
     callback open-pinterest();
     callback set-search-source(int);
+    callback set-search-theme(int);
     callback save-pinterest-token();
     callback clear-pinterest-token();
     callback paste-ref-from-clipboard();
@@ -928,6 +936,27 @@ export component AppWindow inherits Window {
                             font-size: 11px; horizontal-stretch: 1;
                         }
                     }
+                    VerticalLayout {
+                        spacing: 4px;
+                        HorizontalLayout {
+                            height: 27px; spacing: 4px;
+                            Action { label: "Все"; size: 27px; selected: root.search-theme == 0; clicked => {root.set-search-theme(0);} }
+                            Action { label: "Животные"; size: 27px; selected: root.search-theme == 1; clicked => {root.set-search-theme(1);} }
+                            Action { label: "Персонажи"; size: 27px; selected: root.search-theme == 2; clicked => {root.set-search-theme(2);} }
+                            Action { label: "Арты"; size: 27px; selected: root.search-theme == 3; clicked => {root.set-search-theme(3);} }
+                            Action { label: "Птицы"; size: 27px; selected: root.search-theme == 4; clicked => {root.set-search-theme(4);} }
+                            Action { label: "Кошки"; size: 27px; selected: root.search-theme == 5; clicked => {root.set-search-theme(5);} }
+                        }
+                        HorizontalLayout {
+                            height: 27px; spacing: 4px;
+                            Action { label: "Собаки"; size: 27px; selected: root.search-theme == 6; clicked => {root.set-search-theme(6);} }
+                            Action { label: "Драконы"; size: 27px; selected: root.search-theme == 7; clicked => {root.set-search-theme(7);} }
+                            Action { label: "Фурри"; size: 27px; selected: root.search-theme == 8; clicked => {root.set-search-theme(8);} }
+                            Action { label: "Насекомые"; size: 27px; selected: root.search-theme == 9; clicked => {root.set-search-theme(9);} }
+                            Action { label: "Морские"; size: 27px; selected: root.search-theme == 10; clicked => {root.set-search-theme(10);} }
+                            Action { label: "Природа"; size: 27px; selected: root.search-theme == 11; clicked => {root.set-search-theme(11);} }
+                        }
+                    }
                     if root.search-source == 1 : VerticalLayout {
                         spacing: 5px;
                         HorizontalLayout {
@@ -949,9 +978,9 @@ export component AppWindow inherits Window {
                             Action { label: "Вставить картинку из буфера"; clicked => {root.paste-ref-from-clipboard();} }
                         }
                         Hint {
-                            text: root.pinterest-has-token ? "Pinterest API: поиск по ключевым словам и цветам палитры; результаты ранжируются по близости палитры." :
-                                "Официальный Pinterest API требует OAuth-токен приложения с правом pins:read. Без токена откройте Pinterest в браузере, скопируйте картинку (правой кнопкой → «Копировать изображение») и нажмите «Вставить картинку из буфера».";
-                            font-size: 11px; wrap: word-wrap; horizontal-stretch: 1;
+                            text: root.pinterest-has-token ? "Токен сохранён · поиск идёт по теме, палитре и ключевым словам" :
+                                "Нужен OAuth-токен pins:read; без него — Pinterest в браузере + вставка из буфера";
+                            font-size: 11px; horizontal-stretch: 1;
                         }
                     }
                     Rectangle {
@@ -966,7 +995,7 @@ export component AppWindow inherits Window {
                             Rectangle { height: 52px; Icon { width: 44px; height: 44px; drawing: "M10.5 4 A6.5 6.5 0 1 1 10.49 4 M15.5 15.5 L21 21"; ink: Theme.muted; } }
                             Heading { text: "Найдите референсы под вашу палитру"; horizontal-alignment: center; }
                             Hint {
-                                text: "Соберите палитру в «Кругах» или перенесите цвета из «Изображения» кнопкой «В палитру», затем нажмите «Найти по палитре». Можно добавить ключевые слова.";
+                                text: "Соберите палитру в «Кругах» или перенесите цвета из «Изображения» кнопкой «В палитру». Выберите тему (животные, персонажи, арты и др.) или «Все», добавьте ключевые слова и нажмите «Найти».";
                                 wrap: word-wrap; width: 85%; horizontal-alignment: center;
                             }
                             if root.search-message != "" : Hint { text: root.search-message; color: Theme.accent; horizontal-alignment: center; wrap: word-wrap; width: 85%; }
@@ -1006,6 +1035,7 @@ export component AppWindow inherits Window {
                         Label { text: root.ref-title; font-weight: 600; font-size: 14px; }
                         Hint { text: root.ref-author + " · " + root.ref-license + " · " + root.ref-source; font-size: 11px; }
                         Hint { text: "Совпадение палитры: " + root.ref-score + "%"; color: Theme.accent; font-size: 12px; }
+                        Hint { text: root.ref-reason; font-size: 11px; wrap: word-wrap; }
                         Rectangle { height: 2px; }
                         HorizontalLayout {
                             height: 37px; spacing: 6px;
@@ -1019,7 +1049,7 @@ export component AppWindow inherits Window {
                         }
                         HorizontalLayout {
                             height: 37px; spacing: 6px;
-                            Action { label: "Палитру в избранное"; icon: root.star-icon; horizontal-stretch: 1; clicked => {root.save-list(root.ref-title, root.ref-palette);} }
+                            Action { label: "Референс в избранное"; icon: root.star-icon; horizontal-stretch: 1; clicked => {root.save-list("Референс · " + root.ref-theme + " · " + root.ref-title, root.ref-palette);} }
                             Action { label: "В палитру"; primary: true; horizontal-stretch: 1; clicked => {root.apply-list(root.ref-palette);} }
                         }
                     }

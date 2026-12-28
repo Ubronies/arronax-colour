@@ -610,6 +610,9 @@ struct RefResult {
     bytes: Option<Vec<u8>>,
 }
 
+/// Результаты поиска: карточки, всего найдено, получено, прошло тему, источник, пояснение резерва.
+type SearchOutcome = (Vec<RefResult>, u64, usize, usize, String, Option<String>);
+
 fn manual_ref_result(
     img: &image::RgbaImage,
     bytes: Vec<u8>,
@@ -644,6 +647,10 @@ fn manual_ref_result(
         attribution: "Референс вставлен пользователем из буфера обмена".to_string(),
         score,
         palette,
+        tags: vec!["ручной референс".to_string()],
+        theme: "Вручную".to_string(),
+        theme_score: 0,
+        rank_score: score,
     };
     let thumb = if img.width() > 360 || img.height() > 240 {
         image::DynamicImage::ImageRgba8(img.clone())
@@ -666,8 +673,47 @@ fn ref_card(idx: usize, r: &RefResult) -> RefCard {
         author: r.hit.author.clone().into(),
         license: r.hit.license.clone().into(),
         score: r.hit.score as i32,
+        theme: r.hit.theme.clone().into(),
+        theme_score: r.hit.theme_score as i32,
         thumb: rgba_to_slint(&r.thumb),
         palette: model(r.hit.palette.iter().map(|&c| swatch(c))),
+    }
+}
+
+fn ref_reason(r: &RefResult) -> String {
+    if r.hit.theme_score > 0 {
+        let tags = if r.hit.tags.is_empty() {
+            "теги не указаны".to_string()
+        } else {
+            r.hit
+                .tags
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "Тема «{}»: {}% · теги: {}",
+            r.hit.theme, r.hit.theme_score, tags
+        )
+    } else if r.hit.theme == "Все" {
+        if r.hit.tags.is_empty() {
+            "Без темы: подбор по палитре".to_string()
+        } else {
+            format!(
+                "Без темы: подбор по палитре · теги: {}",
+                r.hit
+                    .tags
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    } else {
+        "Ручной референс из буфера: совпадение с рабочей палитрой".to_string()
     }
 }
 
@@ -680,6 +726,8 @@ fn set_ref_selected(ui: &AppWindow, r: &RefResult, idx: usize) {
     ui.set_ref_source(r.hit.source.clone().into());
     ui.set_ref_link(r.hit.landing_url.clone().into());
     ui.set_ref_score(r.hit.score as i32);
+    ui.set_ref_theme(r.hit.theme.clone().into());
+    ui.set_ref_reason(ref_reason(r).into());
     ui.set_ref_palette(model(r.hit.palette.iter().map(|&c| swatch(c))));
 }
 
@@ -1598,32 +1646,55 @@ fn main() -> anyhow::Result<()> {
             }
             let keywords = ui.get_search_query().to_string();
             let token_for_search = if source == 1 { token } else { None };
+            let theme_index = ui
+                .get_search_theme()
+                .clamp(0, search::theme_count().saturating_sub(1) as i32)
+                as usize;
+            let theme_label = search::theme_by_index(theme_index).label.to_string();
+            let source_label = if source == 1 { "Pinterest" } else { "Openverse" };
             ui.set_search_loading(true);
             ui.set_search_selected(-1);
             ui.set_search_results(model(std::iter::empty::<RefCard>()));
-            ui.set_search_message(if source == 1 {
-                "Ищем изображения в Pinterest…".into()
-            } else {
-                "Ищем изображения в Openverse…".into()
-            });
+            ui.set_search_message(
+                format!(
+                    "Ищем референсы: {} · тема «{}»…",
+                    if source == 1 { "Pinterest" } else { "Openverse" },
+                    theme_label
+                )
+                .into(),
+            );
             set_status(
                 &ui,
-                if source == 1 {
-                    "Ищем референсы в Pinterest по палитре…"
-                } else {
-                    "Ищем референсы по палитре…"
-                },
+                format!(
+                    "Ищем референсы по палитре: {} · тема «{}»",
+                    source_label, theme_label
+                ),
             );
             let weak = w.clone();
             let store2 = store.clone();
             std::thread::spawn(move || {
-                let res: anyhow::Result<(Vec<RefResult>, u64)> = (|| {
-                    let (hits, total) = match token_for_search.as_deref() {
-                        Some(tok) => search::fetch_pinterest(tok, &colors, &keywords)?,
-                        None => search::fetch_openverse(&colors, &keywords)?,
+                let res: anyhow::Result<SearchOutcome> = (|| {
+                    let (mut hits, total, provider, note) = match token_for_search.as_deref() {
+                        Some(tok) => {
+                            let (h, t) =
+                                search::fetch_pinterest(tok, &colors, &keywords, theme_index)?;
+                            (h, t, "Pinterest".to_string(), None)
+                        }
+                        None => {
+                            let o = search::fetch_openverse_with_fallback(
+                                &colors,
+                                &keywords,
+                                theme_index,
+                            )?;
+                            (o.hits, o.total, o.provider, o.note)
+                        }
                     };
+                    let raw_count = hits.len();
+                    search::prepare_themed_hits(&mut hits, theme_index);
+                    let themed_count = hits.len();
+                    hits.sort_by_key(|h| std::cmp::Reverse(h.theme_score));
                     let mut out = Vec::new();
-                    for mut hit in hits.into_iter().take(12) {
+                    for mut hit in hits.into_iter().take(16) {
                         let Ok(img) = search::download_thumbnail(&hit.thumbnail_url) else {
                             continue;
                         };
@@ -1642,14 +1713,19 @@ fn main() -> anyhow::Result<()> {
                         };
                         out.push(RefResult { hit, thumb, bytes: None });
                     }
-                    out.sort_by_key(|a| std::cmp::Reverse(a.hit.score));
+                    // Итоговый рейтинг: для темы 65% палитра + 35% тема, для «Все» — палитра.
+                    for r in out.iter_mut() {
+                        r.hit.rank_score =
+                            search::combined_rank(r.hit.score, r.hit.theme_score, theme_index);
+                    }
+                    out.sort_by_key(|r| std::cmp::Reverse(r.hit.rank_score));
                     out.truncate(6);
-                    Ok((out, total))
+                    Ok((out, total, raw_count, themed_count, provider, note))
                 })();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_search_loading(false);
                     match res {
-                        Ok((results, total)) => {
+                        Ok((results, total, raw_count, themed_count, provider, note)) => {
                             let n = results.len();
                             let cards: Vec<RefCard> = results
                                 .iter()
@@ -1664,19 +1740,36 @@ fn main() -> anyhow::Result<()> {
                             *store2.lock().unwrap() = results;
                             ui.set_search_results(model(cards.into_iter()));
                             if n == 0 {
-                                let msg = format!(
-                                    "Не удалось получить превью (Openverse нашёл {total} совпадений). Попробуйте другие ключевые слова или проверьте интернет."
-                                );
+                                let msg = if raw_count == 0 {
+                                    format!(
+                                        "{provider}: по теме «{theme_label}» ничего не найдено. Попробуйте тему «Все», другие ключевые слова или более общий запрос."
+                                    )
+                                } else if themed_count == 0 {
+                                    format!(
+                                        "{provider}: найдено {total}, но результаты не подошли под тему «{theme_label}» (много общих пейзажей/закатов). Попробуйте тему «Все» или уточните ключевые слова."
+                                    )
+                                } else {
+                                    format!(
+                                        "{provider}: подходящие референсы есть, но не удалось загрузить превью. Проверьте интернет и повторите поиск."
+                                    )
+                                };
                                 ui.set_search_message(msg.clone().into());
                                 set_status(&ui, msg);
                             } else {
-                                ui.set_search_message(
-                                    format!(
-                                        "Openverse: найдено {total}, показано {n}. Выберите карточку для подробностей."
-                                    )
-                                    .into(),
+                                let mut msg = format!(
+                                    "{provider}: тема «{theme_label}», найдено {total}, показано {n} (сортировка по палитре и теме)."
                                 );
-                                set_status(&ui, format!("Показано {n} референсов по палитре"));
+                                if let Some(note) = note {
+                                    msg = format!("{note} {msg}");
+                                }
+                                ui.set_search_message(msg.into());
+                                set_status(
+                                    &ui,
+                                    format!(
+                                        "Показано {n} референсов: {provider} · {}",
+                                        theme_label
+                                    ),
+                                );
                             }
                         }
                         Err(e) => {
@@ -1839,6 +1932,30 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    {
+        let w = ui.as_weak();
+        let store = ref_results.clone();
+        ui.on_set_search_theme(move |idx| {
+            let Some(ui) = w.upgrade() else { return };
+            let idx = idx.clamp(0, search::theme_count().saturating_sub(1) as i32);
+            let label = search::theme_by_index(idx as usize).label;
+            ui.set_search_theme(idx);
+            ui.set_search_selected(-1);
+            ui.set_search_results(model(std::iter::empty::<RefCard>()));
+            if let Ok(mut g) = store.lock() {
+                g.clear();
+            }
+            ui.set_search_message(
+                if idx == 0 {
+                    "Тема «Все»: подбор по палитре без тематического фильтра; можно добавить ключевые слова."
+                } else {
+                    "Тема выбрана. Нажмите «Найти», чтобы получить референсы окраса по цветам палитры и теме."
+                }
+                .into(),
+            );
+            set_status(&ui, format!("Тема поиска: {}", label));
+        });
+    }
     {
         let w = ui.as_weak();
         let store = ref_results.clone();
