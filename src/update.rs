@@ -4,11 +4,13 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const REPO: &str = "Ubronies/arronax-colour";
 const EXE_ASSET: &str = "arronax-colour.exe";
+const SETUP_PREFIX: &str = "ArronaxColour-Setup-";
+const SETUP_STABLE: &str = "ArronaxColour-Setup.exe";
 const MAX_SIZE: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -16,6 +18,7 @@ pub struct ReleaseInfo {
     pub version: String,
     pub html_url: String,
     pub download_url: Option<String>,
+    pub installer_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +58,13 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
+fn is_installer_asset(name: &str) -> bool {
+    name == SETUP_STABLE
+        || (name.starts_with(SETUP_PREFIX)
+            && name.ends_with(".exe")
+            && name.len() > SETUP_PREFIX.len() + 4)
+}
+
 pub fn parse_latest(body: &str) -> Result<ReleaseInfo> {
     let r: Release = serde_json::from_str(body).context("Не удалось разобрать ответ GitHub")?;
     ensure!(
@@ -71,10 +81,16 @@ pub fn parse_latest(body: &str) -> Result<ReleaseInfo> {
         .iter()
         .find(|a| a.name == EXE_ASSET)
         .map(|a| a.browser_download_url.clone());
+    let installer_url = r
+        .assets
+        .iter()
+        .find(|a| is_installer_asset(&a.name))
+        .map(|a| a.browser_download_url.clone());
     Ok(ReleaseInfo {
         version,
         html_url: r.html_url,
         download_url,
+        installer_url,
     })
 }
 
@@ -101,12 +117,36 @@ pub fn check() -> Result<Option<ReleaseInfo>> {
     Ok(is_newer(&info.version, env!("CARGO_PKG_VERSION")).then_some(info))
 }
 
-/// Скачивает `arronax-colour.exe` и запускает скрытый скрипт замены после выхода приложения.
-pub fn download_and_install(info: &ReleaseInfo) -> Result<()> {
-    let url = info
-        .download_url
-        .as_deref()
-        .context("В релизе нет файла arronax-colour.exe")?;
+/// Папка штатной установки для текущего пользователя.
+/// `ARRONAX_INSTALL_DIR` позволяет направить миграцию/установку в тестовый каталог.
+pub fn install_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("ARRONAX_INSTALL_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Programs")
+        .join("ArronaxColour")
+}
+
+pub fn installed_exe() -> PathBuf {
+    install_dir().join(EXE_ASSET)
+}
+
+/// Сравнивает пути без учёта регистра (Windows), даже если файла ещё нет.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
+fn download(url: &str) -> Result<Vec<u8>> {
     ensure!(
         url.starts_with("https://github.com/"),
         "Неожиданный адрес загрузки"
@@ -133,14 +173,75 @@ pub fn download_and_install(info: &ReleaseInfo) -> Result<()> {
         data.starts_with(b"MZ"),
         "Скачанный файл не является программой Windows"
     );
+    Ok(data)
+}
 
+fn spawn_hidden_ps(script_path: &Path) -> Result<()> {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(script_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.spawn()
+        .context("Не удалось запустить установку обновления")?;
+    Ok(())
+}
+
+/// Скачивает установщик из релиза и запускает тихое обновление/миграцию после выхода приложения.
+/// Если установщика в релизе нет — заменяет текущий EXE (совместимость со старыми релизами).
+pub fn download_and_install(info: &ReleaseInfo) -> Result<()> {
     let current = std::env::current_exe().context("Не удалось определить путь к программе")?;
     let dir = std::env::temp_dir().join(format!("arronax-colour-update-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
+    let quote = |p: &Path| p.to_string_lossy().replace('\'', "''");
+
+    if let Some(url) = info.installer_url.as_deref() {
+        let data = download(url).context("Не удалось скачать установщик обновления")?;
+        let setup = dir.join("ArronaxColour-Setup.exe");
+        std::fs::write(&setup, &data)?;
+        let installed = installed_exe();
+        let script_path = dir.join("install.ps1");
+        let script = format!(
+            "$ErrorActionPreference = 'SilentlyContinue'\r\n\
+             Wait-Process -Id {pid} -Timeout 60\r\n\
+             Start-Sleep -Milliseconds 500\r\n\
+             $setup = '{setup}'\r\n\
+             $installed = '{installed}'\r\n\
+             $cur = '{cur}'\r\n\
+             Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait\r\n\
+             Start-Sleep -Milliseconds 600\r\n\
+             if (Test-Path -LiteralPath $installed) {{ Start-Process -FilePath $installed }} elseif (Test-Path -LiteralPath $cur) {{ Start-Process -FilePath $cur }}\r\n\
+             Remove-Item -LiteralPath $setup -Force\r\n\
+             if (Test-Path \"$env:SystemRoot\\System32\\ie4uinit.exe\") {{ Start-Process -FilePath \"$env:SystemRoot\\System32\\ie4uinit.exe\" -ArgumentList '-show' -WindowStyle Hidden -Wait }}\r\n\
+             Remove-Item -LiteralPath $PSCommandPath -Force\r\n\
+             Remove-Item -LiteralPath (Split-Path $PSCommandPath) -Force\r\n",
+            pid = std::process::id(),
+            setup = quote(&setup),
+            installed = quote(&installed),
+            cur = quote(&current),
+        );
+        std::fs::write(&script_path, script)?;
+        return spawn_hidden_ps(&script_path);
+    }
+
+    let url = info
+        .download_url
+        .as_deref()
+        .context("В релизе нет ни установщика, ни файла arronax-colour.exe")?;
+    let data = download(url)?;
     let new_exe = dir.join(EXE_ASSET);
     std::fs::write(&new_exe, &data)?;
     let script_path = dir.join("install.ps1");
-    let quote = |p: &PathBuf| p.to_string_lossy().replace('\'', "''");
     let script = format!(
         "$ErrorActionPreference = 'SilentlyContinue'\r\n\
          Wait-Process -Id {pid} -Timeout 60\r\n\
@@ -158,24 +259,7 @@ pub fn download_and_install(info: &ReleaseInfo) -> Result<()> {
         cur = quote(&current),
     );
     std::fs::write(&script_path, script)?;
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-WindowStyle",
-        "Hidden",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-    ])
-    .arg(&script_path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.spawn()
-        .context("Не удалось запустить установку обновления")?;
-    Ok(())
+    spawn_hidden_ps(&script_path)
 }
 
 #[cfg(test)]
@@ -210,6 +294,30 @@ mod tests {
             info.download_url.as_deref(),
             Some("https://github.com/Ubronies/arronax-colour/releases/download/v0.2.0/arronax-colour.exe")
         );
+        assert_eq!(info.installer_url, None);
+    }
+
+    #[test]
+    fn prefers_installer_asset_when_present() {
+        let json = r#"{
+            "tag_name": "v0.7.0",
+            "html_url": "https://github.com/Ubronies/arronax-colour/releases/tag/v0.7.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "arronax-colour.exe", "browser_download_url": "https://github.com/Ubronies/arronax-colour/releases/download/v0.7.0/arronax-colour.exe"},
+                {"name": "ArronaxColour-0.7.0.zip", "browser_download_url": "https://github.com/Ubronies/arronax-colour/releases/download/v0.7.0/ArronaxColour-0.7.0.zip"},
+                {"name": "ArronaxColour-Setup-0.7.0.exe", "browser_download_url": "https://github.com/Ubronies/arronax-colour/releases/download/v0.7.0/ArronaxColour-Setup-0.7.0.exe"}
+            ]
+        }"#;
+        let info = parse_latest(json).unwrap();
+        assert_eq!(
+            info.installer_url.as_deref(),
+            Some("https://github.com/Ubronies/arronax-colour/releases/download/v0.7.0/ArronaxColour-Setup-0.7.0.exe")
+        );
+        assert!(is_installer_asset("ArronaxColour-Setup.exe"));
+        assert!(!is_installer_asset("ArronaxColour-Setup.zip"));
+        assert!(!is_installer_asset("ArronaxColour-Setup-.exe"));
     }
 
     #[test]

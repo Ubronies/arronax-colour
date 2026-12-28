@@ -746,7 +746,159 @@ fn setup_editor(ui: &AppWindow) {
     });
 }
 
+#[cfg(windows)]
+fn hidden_powershell(script_path: &std::path::Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(script_path)
+    .creation_flags(0x08000000);
+    cmd
+}
+
+fn log_migration_error(text: &str) {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(dir).join("ArronaxColour");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("migration.log"), text);
+    }
+}
+
+/// Копирует переносимую/обновлённую копию в папку пользователя, создаёт ярлыки «Пуск» → Rusty Inc
+/// и запись в «Программы и компоненты», чтобы автообновление старых копий завершалось установкой.
+#[cfg(windows)]
+fn migrate_to_install(current: &std::path::Path) -> anyhow::Result<()> {
+    let dir = update::install_dir();
+    let target = update::installed_exe();
+    std::fs::create_dir_all(&dir).context("Не удалось создать папку установки")?;
+    if !update::same_path(current, &target) {
+        let tmp = dir.join("arronax-colour.exe.new");
+        std::fs::copy(current, &tmp)
+            .context("Не удалось скопировать программу в папку установки")?;
+        std::fs::rename(&tmp, &target)
+            .context("Не удалось заменить программу в папке установки")?;
+    }
+    let target_s = target.to_string_lossy().replace('\'', "''");
+    let dir_s = dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "\u{feff}$ErrorActionPreference = 'Stop'\r\n\
+         $shell = New-Object -ComObject WScript.Shell\r\n\
+         $folder = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Rusty Inc'\r\n\
+         New-Item -ItemType Directory -Force -Path $folder | Out-Null\r\n\
+         $lnk = $shell.CreateShortcut((Join-Path $folder 'Arronax Colour.lnk'))\r\n\
+         $lnk.TargetPath = '{target}'\r\n\
+         $lnk.WorkingDirectory = '{dir}'\r\n\
+         $lnk.IconLocation = '{target},0'\r\n\
+         $lnk.Save()\r\n\
+         $un = $shell.CreateShortcut((Join-Path $folder 'Удалить Arronax Colour.lnk'))\r\n\
+         $un.TargetPath = '{target}'\r\n\
+         $un.Arguments = '--uninstall'\r\n\
+         $un.WorkingDirectory = '{dir}'\r\n\
+         $un.IconLocation = '{target},0'\r\n\
+         $un.Save()\r\n\
+         $key = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{7E4B8D3A-6C21-4F6B-9E2A-3A5C1D9B7F50}}_is1'\r\n\
+         New-Item -Path $key -Force | Out-Null\r\n\
+         Set-ItemProperty -Path $key -Name DisplayName -Value 'Arronax Colour'\r\n\
+         Set-ItemProperty -Path $key -Name DisplayVersion -Value '{version}'\r\n\
+         Set-ItemProperty -Path $key -Name Publisher -Value 'Rusty Inc'\r\n\
+         Set-ItemProperty -Path $key -Name InstallLocation -Value '{dir}'\r\n\
+         Set-ItemProperty -Path $key -Name DisplayIcon -Value '{target},0'\r\n\
+         Set-ItemProperty -Path $key -Name UninstallString -Value ('\"' + '{target}' + '\" --uninstall')\r\n\
+         Set-ItemProperty -Path $key -Name NoModify -Value 1 -Type DWord\r\n\
+         Set-ItemProperty -Path $key -Name NoRepair -Value 1 -Type DWord\r\n\
+         if (Test-Path \"$env:SystemRoot\\System32\\ie4uinit.exe\") {{ Start-Process -FilePath \"$env:SystemRoot\\System32\\ie4uinit.exe\" -ArgumentList '-show' -WindowStyle Hidden -Wait }}\r\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n\
+         Remove-Item -LiteralPath (Split-Path $PSCommandPath) -Force -ErrorAction SilentlyContinue\r\n",
+        target = target_s,
+        dir = dir_s,
+        version = VERSION,
+    );
+    let task_dir =
+        std::env::temp_dir().join(format!("arronax-colour-migrate-{}", std::process::id()));
+    std::fs::create_dir_all(&task_dir)?;
+    let script_path = task_dir.join("migrate.ps1");
+    std::fs::write(&script_path, script)?;
+    let status = hidden_powershell(&script_path)
+        .status()
+        .context("Не удалось запустить миграцию установки")?;
+    anyhow::ensure!(
+        status.success(),
+        "Не удалось создать ярлыки и запись установки"
+    );
+    Ok(())
+}
+
+/// Удаление установленной копии, ярлыков и записи «Программы и компоненты».
+/// Пользовательские палитры в %APPDATA%\ArronaxColour сохраняются.
+#[cfg(windows)]
+fn run_uninstall() -> anyhow::Result<()> {
+    let dir = update::install_dir();
+    let dir_s = dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "\u{feff}$ErrorActionPreference = 'SilentlyContinue'\r\n\
+         Wait-Process -Id {pid} -Timeout 60\r\n\
+         Start-Sleep -Milliseconds 500\r\n\
+         Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Rusty Inc\\Arronax Colour.lnk') -Force\r\n\
+         Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Rusty Inc\\Удалить Arronax Colour.lnk') -Force\r\n\
+         $desktop = [Environment]::GetFolderPath('Desktop')\r\n\
+         Remove-Item -LiteralPath (Join-Path $desktop 'Arronax Colour.lnk') -Force\r\n\
+         Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{7E4B8D3A-6C21-4F6B-9E2A-3A5C1D9B7F50}}_is1' -Recurse -Force\r\n\
+         Remove-Item -LiteralPath '{dir}' -Recurse -Force\r\n\
+         if (Test-Path \"$env:SystemRoot\\System32\\ie4uinit.exe\") {{ Start-Process -FilePath \"$env:SystemRoot\\System32\\ie4uinit.exe\" -ArgumentList '-show' -WindowStyle Hidden -Wait }}\r\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force\r\n\
+         Remove-Item -LiteralPath (Split-Path $PSCommandPath) -Force\r\n",
+        pid = std::process::id(),
+        dir = dir_s,
+    );
+    let task_dir =
+        std::env::temp_dir().join(format!("arronax-colour-uninstall-{}", std::process::id()));
+    std::fs::create_dir_all(&task_dir)?;
+    let script_path = task_dir.join("uninstall.ps1");
+    std::fs::write(&script_path, script)?;
+    hidden_powershell(&script_path)
+        .spawn()
+        .context("Не удалось запустить удаление")?;
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    {
+        if args.iter().any(|a| a == "--uninstall") {
+            let _ = run_uninstall();
+            return Ok(());
+        }
+        // Старые переносимые копии (0.1.0–0.6.x), обновлённые автозаменой EXE, при первом запуске
+        // новой версии переезжают в папку пользователя с ярлыком в «Пуск» → Rusty Inc.
+        if !cfg!(debug_assertions)
+            && !args.iter().any(|a| a == "--portable")
+            && std::env::var_os("ARRONAX_NO_MIGRATE").is_none()
+        {
+            if let Ok(current) = std::env::current_exe() {
+                let target = update::installed_exe();
+                if !update::same_path(&current, &target) {
+                    match migrate_to_install(&current) {
+                        Ok(()) => {
+                            if std::process::Command::new(&target).spawn().is_ok() {
+                                return Ok(());
+                            }
+                            log_migration_error("Не удалось запустить установленную копию");
+                        }
+                        Err(e) => log_migration_error(&format!("{e:#}")),
+                    }
+                }
+            }
+        }
+    }
+    let _ = args;
     let ui = AppWindow::new()?;
     let pending = Arc::new(Mutex::new(None));
     setup_editor(&ui);

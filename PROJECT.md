@@ -1,6 +1,6 @@
 # Arronax Colour
 
-Arronax Colour 0.6.0 — приложение для Windows на Rust и Slint с иконкой, установщиком для текущего пользователя, обновлённым цветовым кругом и вставкой изображений из буфера обмена. В нём можно выбрать или сгенерировать набор, собрать палитру на круге, извлечь цвета из изображения, добавить палитру в избранное и экспортировать её в JSON. Инструкция и снимки всех трёх режимов есть в [README](README.md).
+Arronax Colour 0.7.0 — приложение для Windows на Rust и Slint с иконкой, установщиком для текущего пользователя, автообновлением через установщик и миграцией старых переносимых копий в папку пользователя. В нём можно выбрать или сгенерировать набор, собрать палитру на круге, извлечь цвета из изображения, добавить палитру в избранное и экспортировать её в JSON. Инструкция и снимки всех трёх режимов есть в [README](README.md).
 
 ## Исходники и данные
 
@@ -9,12 +9,12 @@ Arronax Colour 0.6.0 — приложение для Windows на Rust и Slint 
 | Файл | Назначение |
 | --- | --- |
 | [ui/main.slint](ui/main.slint) | Навигация, галерея и «Избранное», редактор с маркерами гармонии и связями на круге, просмотр изображения, адаптивная сетка гармоний и строка статуса |
-| [src/main.rs](src/main.rs) | Обработчики, Adobe-подобный подбор комплекта, модель палитр, избранное без дублей, отрисовка круга 1024 px, буфер обмена (текст и картинки через arboard), Ctrl+V и drag-and-drop через winit, диалоги и экспорт JSON во всех режимах |
+| [src/main.rs](src/main.rs) | Обработчики, Adobe-подобный подбор комплекта, модель палитр, избранное без дублей, отрисовка круга 1024 px, буфер обмена (текст и картинки через arboard), Ctrl+V и drag-and-drop через winit, диалоги, экспорт JSON, миграция переносимой копии в папку пользователя и `--uninstall` |
 | [src/color.rs](src/color.rs) | HEX, RGB, HSV, HSL, переход в OKLab и шесть гармоний (включая квадрат и прямоугольник) |
 | [src/generator.rs](src/generator.rs) | Пять тем, выбор тонов и светлоты, закрепление цветов |
 | [src/extract.rs](src/extract.rs) | Выборка пикселей, k-means++, объединение близких оттенков и расчёт долей |
 | [src/palette.rs](src/palette.rs) | 16 пресетов, чтение и атомарная запись библиотеки |
-| [src/update.rs](src/update.rs) | Проверка GitHub Releases, сравнение версий, загрузка и замена EXE (в том числе установленного в `%LOCALAPPDATA%\Programs\ArronaxColour`) |
+| [src/update.rs](src/update.rs) | Проверка GitHub Releases, выбор установщика `ArronaxColour-Setup-*.exe` (тихое обновление/миграция) или запасная замена EXE; пути установки в `%LOCALAPPDATA%\Programs\ArronaxColour` |
 | [build.rs](build.rs) | Сборка Slint, иконка EXE и VERSIONINFO (версия, компания Rusty Inc) |
 | [assets/arronax-colour.ico](assets/arronax-colour.ico), [assets/app-icon.png](assets/app-icon.png), [tools/make-icon.ps1](tools/make-icon.ps1) | Многоразмерная иконка 16–256 px, PNG для окна и генератор |
 | [installer/arronax-colour.iss](installer/arronax-colour.iss) | Inno Setup: установка без админских прав в `%LOCALAPPDATA%\Programs\ArronaxColour`, ярлыки в «Пуск» → `Rusty Inc`, удаление и запись в «Программы и компоненты» |
