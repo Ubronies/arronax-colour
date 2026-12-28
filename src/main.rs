@@ -24,8 +24,9 @@ use slint::winit_030::{
 use slint::{Image, Model, ModelRc, SharedPixelBuffer, VecModel};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WHEEL: u32 = 1024;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -610,8 +611,203 @@ struct RefResult {
     bytes: Option<Vec<u8>>,
 }
 
-/// Результаты поиска: карточки, всего найдено, получено, прошло тему, источник, пояснение резерва.
-type SearchOutcome = (Vec<RefResult>, u64, usize, usize, String, Option<String>);
+#[derive(Default)]
+struct SearchRuntimeState {
+    cancel: bool,
+    generation: u64,
+    stage: String,
+    done: usize,
+    total: usize,
+    started: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct SearchSession {
+    colors: Vec<Rgb>,
+    keywords: String,
+    theme_index: usize,
+    token: Option<String>,
+    theme_label: String,
+    provider: String,
+    note: Option<String>,
+    cursor: Option<search::SearchCursor>,
+}
+
+struct ProcessedPage {
+    results: Vec<RefResult>,
+    total: u64,
+    raw_count: usize,
+    themed_count: usize,
+    provider: String,
+    note: Option<String>,
+    next: Option<search::SearchCursor>,
+    rejected: usize,
+    reject_reasons: String,
+}
+
+fn process_search_page(
+    outcome: search::FetchOutcome,
+    colors: &[Rgb],
+    theme_index: usize,
+    runtime: &Arc<Mutex<SearchRuntimeState>>,
+) -> ProcessedPage {
+    let search::FetchOutcome {
+        mut hits,
+        total,
+        provider,
+        note,
+        next,
+    } = outcome;
+    let raw_count = hits.len();
+    search::prepare_themed_hits(&mut hits, theme_index);
+    search::dedupe_hits(&mut hits);
+    let themed_count = hits.len();
+    hits.sort_by_key(|h| std::cmp::Reverse(h.theme_score));
+    let jobs: Vec<search::SearchHit> = hits.into_iter().take(16).collect();
+    let total_jobs = jobs.len();
+    if total_jobs == 0 {
+        return ProcessedPage {
+            results: Vec::new(),
+            total,
+            raw_count,
+            themed_count,
+            provider,
+            note,
+            next,
+            rejected: 0,
+            reject_reasons: String::new(),
+        };
+    }
+    {
+        let mut rt = runtime.lock().unwrap();
+        rt.done = 0;
+        rt.total = total_jobs;
+        rt.stage = format!("Загрузка и проверка превью: 0/{total_jobs}");
+    }
+    let results: Mutex<Vec<Option<RefResult>>> =
+        Mutex::new((0..total_jobs).map(|_| None).collect());
+    let next_idx = AtomicUsize::new(0);
+    let rejected_map: Mutex<std::collections::HashMap<&'static str, usize>> =
+        Mutex::new(std::collections::HashMap::new());
+    let workers = total_jobs.min(6);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let results = &results;
+            let next_idx = &next_idx;
+            let jobs = &jobs;
+            let rejected_map = &rejected_map;
+            let runtime = &runtime;
+            scope.spawn(move || loop {
+                if runtime.lock().unwrap().cancel {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= jobs.len() {
+                    break;
+                }
+                let mut hit = jobs[idx].clone();
+                let res = (|| -> Option<RefResult> {
+                    let img = search::download_thumbnail(&hit.thumbnail_url).ok()?;
+                    let samples = extract::sample(&img);
+                    if samples.is_empty() {
+                        return None;
+                    }
+                    let extracted = extract::extract_colors(&samples, 6);
+                    let palette: Vec<Rgb> = extracted.iter().map(|c| c.color).collect();
+                    let rgba = img.to_rgba8();
+                    let q = search::assess_image(&rgba, colors, &palette);
+                    if let Some(reason) = search::image_reject_reason(&q, colors) {
+                        *rejected_map.lock().unwrap().entry(reason).or_insert(0) += 1;
+                        return None;
+                    }
+                    let base = search::score_match(colors, &palette);
+                    hit.score = search::quality_adjusted_score(base, &q, colors);
+                    hit.palette = palette;
+                    let thumb = if img.width() > 360 || img.height() > 240 {
+                        img.thumbnail(360, 240).to_rgba8()
+                    } else {
+                        rgba
+                    };
+                    Some(RefResult {
+                        hit,
+                        thumb,
+                        bytes: None,
+                    })
+                })();
+                if let Some(r) = res {
+                    results.lock().unwrap()[idx] = Some(r);
+                }
+                let mut rt = runtime.lock().unwrap();
+                rt.done = (rt.done + 1).min(total_jobs);
+                rt.stage = format!("Загрузка и проверка превью: {}/{}", rt.done, total_jobs);
+            });
+        }
+    });
+    if runtime.lock().unwrap().cancel {
+        return ProcessedPage {
+            results: Vec::new(),
+            total,
+            raw_count,
+            themed_count,
+            provider,
+            note,
+            next: None,
+            rejected: 0,
+            reject_reasons: "поиск отменён".to_string(),
+        };
+    }
+    let mut out: Vec<RefResult> = results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    for r in out.iter_mut() {
+        r.hit.rank_score = search::combined_rank(r.hit.score, r.hit.theme_score, theme_index);
+    }
+    out.sort_by_key(|r| std::cmp::Reverse(r.hit.rank_score));
+    out.truncate(6);
+    let map = rejected_map.into_inner().unwrap();
+    let rejected: usize = map.values().sum();
+    let mut pairs: Vec<(&'static str, usize)> = map.into_iter().collect();
+    pairs.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+    let reject_reasons = pairs
+        .iter()
+        .take(2)
+        .map(|(r, c)| format!("{r} — {c}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    ProcessedPage {
+        results: out,
+        total,
+        raw_count,
+        themed_count,
+        provider,
+        note,
+        next,
+        rejected,
+        reject_reasons,
+    }
+}
+
+fn reset_search_runtime(runtime: &Arc<Mutex<SearchRuntimeState>>) -> u64 {
+    let mut rt = runtime.lock().unwrap();
+    rt.cancel = false;
+    rt.generation = rt.generation.wrapping_add(1);
+    rt.stage = "Поиск референсов…".to_string();
+    rt.done = 0;
+    rt.total = 0;
+    rt.started = Some(Instant::now());
+    rt.generation
+}
+
+fn cancel_search_runtime(runtime: &Arc<Mutex<SearchRuntimeState>>) {
+    let mut rt = runtime.lock().unwrap();
+    rt.cancel = true;
+    rt.generation = rt.generation.wrapping_add(1);
+    rt.stage = "Отменено".to_string();
+    rt.started = None;
+}
 
 fn manual_ref_result(
     img: &image::RgbaImage,
@@ -1610,13 +1806,44 @@ fn main() -> anyhow::Result<()> {
     let pinterest_token: Arc<Mutex<Option<String>>> =
         Arc::new(Mutex::new(search::load_pinterest_token()));
     ui.set_pinterest_has_token(pinterest_token.lock().unwrap().is_some());
+    let search_runtime: Arc<Mutex<SearchRuntimeState>> =
+        Arc::new(Mutex::new(SearchRuntimeState::default()));
+    let search_session: Arc<Mutex<Option<SearchSession>>> = Arc::new(Mutex::new(None));
+    let _search_progress_timer = {
+        let weak = ui.as_weak();
+        let runtime = search_runtime.clone();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(200),
+            move || {
+                let Some(ui) = weak.upgrade() else { return };
+                if !ui.get_search_loading() && !ui.get_search_loading_more() {
+                    return;
+                }
+                let rt = runtime.lock().unwrap();
+                let elapsed = rt.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+                let stage = if rt.stage.is_empty() {
+                    "Поиск референсов…".to_string()
+                } else {
+                    rt.stage.clone()
+                };
+                ui.set_search_progress(
+                    format!("{stage} · прошло {elapsed} с · обычно 5–15 с").into(),
+                );
+            },
+        );
+        timer
+    };
     {
         let w = ui.as_weak();
         let store = ref_results.clone();
         let token_state = pinterest_token.clone();
+        let runtime = search_runtime.clone();
+        let session = search_session.clone();
         ui.on_search_images(move || {
             let Some(ui) = w.upgrade() else { return };
-            if ui.get_search_loading() {
+            if ui.get_search_loading() || ui.get_search_loading_more() {
                 return;
             }
             let colors: Vec<Rgb> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
@@ -1652,93 +1879,106 @@ fn main() -> anyhow::Result<()> {
                 as usize;
             let theme_label = search::theme_by_index(theme_index).label.to_string();
             let source_label = if source == 1 { "Pinterest" } else { "Openverse" };
+            let gen = reset_search_runtime(&runtime);
+            {
+                let mut rt = runtime.lock().unwrap();
+                rt.stage = if source == 1 {
+                    "Поиск в Pinterest API…".to_string()
+                } else {
+                    "Поиск в Openverse (при дневном лимите — резерв Wikimedia Commons)…"
+                        .to_string()
+                };
+            }
             ui.set_search_loading(true);
+            ui.set_search_loading_more(false);
+            ui.set_search_has_more(false);
+            ui.set_search_progress("Поиск референсов… · обычно 5–15 с".into());
             ui.set_search_selected(-1);
             ui.set_search_results(model(std::iter::empty::<RefCard>()));
+            ui.set_search_row_count(0);
+            if let Ok(mut g) = store.lock() {
+                g.clear();
+            }
+            *session.lock().unwrap() = None;
             ui.set_search_message(
-                format!(
-                    "Ищем референсы: {} · тема «{}»…",
-                    if source == 1 { "Pinterest" } else { "Openverse" },
-                    theme_label
-                )
-                .into(),
+                format!("Ищем референсы: {source_label} · тема «{theme_label}»…").into(),
             );
             set_status(
                 &ui,
-                format!(
-                    "Ищем референсы по палитре: {} · тема «{}»",
-                    source_label, theme_label
-                ),
+                format!("Ищем референсы по палитре: {source_label} · тема «{theme_label}»"),
             );
             let weak = w.clone();
             let store2 = store.clone();
+            let runtime2 = runtime.clone();
+            let session2 = session.clone();
             std::thread::spawn(move || {
-                let res: anyhow::Result<SearchOutcome> = (|| {
-                    let (mut hits, total, provider, note) = match token_for_search.as_deref() {
-                        Some(tok) => {
-                            let (h, t) =
-                                search::fetch_pinterest(tok, &colors, &keywords, theme_index)?;
-                            (h, t, "Pinterest".to_string(), None)
-                        }
-                        None => {
-                            let o = search::fetch_openverse_with_fallback(
-                                &colors,
-                                &keywords,
-                                theme_index,
-                            )?;
-                            (o.hits, o.total, o.provider, o.note)
-                        }
+                let res: anyhow::Result<ProcessedPage> = (|| {
+                    let outcome = match token_for_search.as_deref() {
+                        Some(tok) => search::fetch_pinterest_first(
+                            tok,
+                            &colors,
+                            &keywords,
+                            theme_index,
+                        )?,
+                        None => search::fetch_first_page(&colors, &keywords, theme_index)?,
                     };
-                    let raw_count = hits.len();
-                    search::prepare_themed_hits(&mut hits, theme_index);
-                    let themed_count = hits.len();
-                    hits.sort_by_key(|h| std::cmp::Reverse(h.theme_score));
-                    let mut out = Vec::new();
-                    for mut hit in hits.into_iter().take(16) {
-                        let Ok(img) = search::download_thumbnail(&hit.thumbnail_url) else {
-                            continue;
-                        };
-                        let samples = extract::sample(&img);
-                        if samples.is_empty() {
-                            continue;
-                        }
-                        let extracted = extract::extract_colors(&samples, 6);
-                        let palette: Vec<Rgb> = extracted.iter().map(|c| c.color).collect();
-                        hit.score = search::score_match(&colors, &palette);
-                        hit.palette = palette;
-                        let thumb = if img.width() > 360 || img.height() > 240 {
-                            img.thumbnail(360, 240).to_rgba8()
-                        } else {
-                            img.to_rgba8()
-                        };
-                        out.push(RefResult { hit, thumb, bytes: None });
+                    if runtime2.lock().unwrap().cancel {
+                        return Err(anyhow::anyhow!("__cancelled__"));
                     }
-                    // Итоговый рейтинг: для темы 65% палитра + 35% тема, для «Все» — палитра.
-                    for r in out.iter_mut() {
-                        r.hit.rank_score =
-                            search::combined_rank(r.hit.score, r.hit.theme_score, theme_index);
-                    }
-                    out.sort_by_key(|r| std::cmp::Reverse(r.hit.rank_score));
-                    out.truncate(6);
-                    Ok((out, total, raw_count, themed_count, provider, note))
+                    Ok(process_search_page(outcome, &colors, theme_index, &runtime2))
                 })();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
+                    let still_current = {
+                        let rt = runtime2.lock().unwrap();
+                        !rt.cancel && rt.generation == gen
+                    };
+                    if !still_current {
+                        return;
+                    }
                     ui.set_search_loading(false);
+                    ui.set_search_progress("".into());
                     match res {
-                        Ok((results, total, raw_count, themed_count, provider, note)) => {
+                        Ok(page) => {
+                            let ProcessedPage {
+                                results,
+                                total,
+                                raw_count,
+                                themed_count,
+                                provider,
+                                note,
+                                next,
+                                rejected,
+                                reject_reasons,
+                            } = page;
                             let n = results.len();
-                            let cards: Vec<RefCard> = results
-                                .iter()
-                                .enumerate()
-                                .map(|(i, r)| ref_card(i, r))
-                                .collect();
-                            if let Some(first) = results.first() {
-                                set_ref_selected(&ui, first, 0);
-                            } else {
-                                ui.set_search_selected(-1);
+                            let has_more = n > 0 && next.is_some();
+                            {
+                                let mut g = store2.lock().unwrap();
+                                *g = results;
+                                let cards: Vec<RefCard> = g
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, r)| ref_card(i, r))
+                                    .collect();
+                                if let Some(first) = g.first() {
+                                    set_ref_selected(&ui, first, 0);
+                                } else {
+                                    ui.set_search_selected(-1);
+                                }
+                                ui.set_search_results(model(cards.into_iter()));
+                                ui.set_search_row_count(g.len().div_ceil(2) as i32);
                             }
-                            *store2.lock().unwrap() = results;
-                            ui.set_search_results(model(cards.into_iter()));
+                            ui.set_search_has_more(has_more);
+                            *session2.lock().unwrap() = Some(SearchSession {
+                                colors: colors.clone(),
+                                keywords: keywords.clone(),
+                                theme_index,
+                                token: token_for_search.clone(),
+                                theme_label: theme_label.clone(),
+                                provider: provider.clone(),
+                                note: note.clone(),
+                                cursor: if n > 0 { next } else { None },
+                            });
                             if n == 0 {
                                 let msg = if raw_count == 0 {
                                     format!(
@@ -1746,7 +1986,11 @@ fn main() -> anyhow::Result<()> {
                                     )
                                 } else if themed_count == 0 {
                                     format!(
-                                        "{provider}: найдено {total}, но результаты не подошли под тему «{theme_label}» (много общих пейзажей/закатов). Попробуйте тему «Все» или уточните ключевые слова."
+                                        "{provider}: найдено {total}, но результаты не подошли под тему «{theme_label}» или отсеяны фильтрами (мемы, иконки, шкуры, пейзажи). Попробуйте другую тему или ключевые слова."
+                                    )
+                                } else if rejected > 0 {
+                                    format!(
+                                        "{provider}: после проверки качества не осталось подходящих карточек (отсеяно {rejected}: {reject_reasons}). Это были иконки, мемы, белые шкуры или однотонные картинки. Попробуйте другую тему или палитру."
                                     )
                                 } else {
                                     format!(
@@ -1757,30 +2001,223 @@ fn main() -> anyhow::Result<()> {
                                 set_status(&ui, msg);
                             } else {
                                 let mut msg = format!(
-                                    "{provider}: тема «{theme_label}», найдено {total}, показано {n} (сортировка по палитре и теме)."
+                                    "{provider}: тема «{theme_label}», найдено {total}, показано {n}."
                                 );
                                 if let Some(note) = note {
                                     msg = format!("{note} {msg}");
+                                }
+                                if rejected > 0 {
+                                    msg.push_str(&format!(
+                                        " Отсеяно фильтрами качества: {rejected} ({reject_reasons})."
+                                    ));
+                                }
+                                if !has_more {
+                                    msg.push_str(" Больше результатов нет.");
                                 }
                                 ui.set_search_message(msg.into());
                                 set_status(
                                     &ui,
                                     format!(
-                                        "Показано {n} референсов: {provider} · {}",
-                                        theme_label
+                                        "Показано {n} референсов: {provider} · {theme_label}"
                                     ),
                                 );
                             }
                         }
                         Err(e) => {
-                            ui.set_search_results(model(std::iter::empty::<RefCard>()));
-                            let msg = format!("Поиск не удался: {e}");
+                            let msg = format!(
+                                "Поиск не удался: {e} Можно изменить тему или запрос и повторить."
+                            );
                             ui.set_search_message(msg.clone().into());
                             set_status(&ui, msg);
                         }
                     }
                 });
             });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let store = ref_results.clone();
+        let runtime = search_runtime.clone();
+        let session = search_session.clone();
+        ui.on_load_more_refs(move || {
+            let Some(ui) = w.upgrade() else { return };
+            if ui.get_search_loading() || ui.get_search_loading_more() {
+                return;
+            }
+            let Some(sess) = session.lock().unwrap().clone() else {
+                return;
+            };
+            let Some(cursor) = sess.cursor.clone() else {
+                ui.set_search_has_more(false);
+                ui.set_search_message("Больше результатов нет.".into());
+                return;
+            };
+            let gen = reset_search_runtime(&runtime);
+            {
+                let mut rt = runtime.lock().unwrap();
+                rt.stage = "Загрузка следующей порции…".to_string();
+            }
+            ui.set_search_loading_more(true);
+            ui.set_search_progress("Загрузка следующей порции… · обычно 5–10 с".into());
+            set_status(
+                &ui,
+                format!(
+                    "Загружаем ещё референсы: {} · {}",
+                    sess.provider, sess.theme_label
+                ),
+            );
+            let weak = w.clone();
+            let store2 = store.clone();
+            let runtime2 = runtime.clone();
+            let session2 = session.clone();
+            std::thread::spawn(move || {
+                let res: anyhow::Result<ProcessedPage> = (|| {
+                    let outcome = search::fetch_next_page(
+                        &cursor,
+                        sess.token.as_deref(),
+                        &sess.colors,
+                        &sess.keywords,
+                        sess.theme_index,
+                    )?;
+                    if runtime2.lock().unwrap().cancel {
+                        return Err(anyhow::anyhow!("__cancelled__"));
+                    }
+                    Ok(process_search_page(
+                        outcome,
+                        &sess.colors,
+                        sess.theme_index,
+                        &runtime2,
+                    ))
+                })();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    let still_current = {
+                        let rt = runtime2.lock().unwrap();
+                        !rt.cancel && rt.generation == gen
+                    };
+                    if !still_current {
+                        return;
+                    }
+                    ui.set_search_loading_more(false);
+                    ui.set_search_progress("".into());
+                    match res {
+                        Ok(page) => {
+                            let ProcessedPage {
+                                results,
+                                total,
+                                raw_count,
+                                themed_count,
+                                provider,
+                                note,
+                                next,
+                                rejected,
+                                reject_reasons,
+                            } = page;
+                            let added;
+                            {
+                                let mut g = store2.lock().unwrap();
+                                let existing: std::collections::HashSet<String> =
+                                    g.iter().map(|r| r.hit.id.clone()).collect();
+                                let fresh: Vec<RefResult> = results
+                                    .into_iter()
+                                    .filter(|r| !existing.contains(&r.hit.id))
+                                    .collect();
+                                added = fresh.len();
+                                g.extend(fresh);
+                                let cards: Vec<RefCard> = g
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, r)| ref_card(i, r))
+                                    .collect();
+                                ui.set_search_results(model(cards.into_iter()));
+                                ui.set_search_row_count(g.len().div_ceil(2) as i32);
+                                if ui.get_search_selected() < 0 {
+                                    if let Some(first) = g.first() {
+                                        set_ref_selected(&ui, first, 0);
+                                    }
+                                }
+                            }
+                            let has_next = {
+                                let mut s = session2.lock().unwrap();
+                                if let Some(sess) = s.as_mut() {
+                                    sess.cursor = next;
+                                    if note.is_some() {
+                                        sess.note = note;
+                                    }
+                                    if sess.provider.is_empty() {
+                                        sess.provider = provider.clone();
+                                    }
+                                    sess.cursor.is_some()
+                                } else {
+                                    false
+                                }
+                            };
+                            ui.set_search_has_more(has_next);
+                            let total_shown = store2.lock().unwrap().len();
+                            let msg = if added > 0 {
+                                let _ = total;
+                                let mut m = format!(
+                                    "{provider}: добавлено ещё {added}, всего показано {total_shown}."
+                                );
+                                if rejected > 0 {
+                                    m.push_str(&format!(
+                                        " Отсеяно фильтрами: {rejected} ({reject_reasons})."
+                                    ));
+                                }
+                                if !has_next {
+                                    m.push_str(" Больше результатов нет.");
+                                }
+                                m
+                            } else if raw_count == 0 || themed_count == 0 {
+                                if has_next {
+                                    "На этой порции не нашлось подходящих карточек; можно нажать «Показать ещё» или изменить тему.".to_string()
+                                } else {
+                                    "Больше результатов нет.".to_string()
+                                }
+                            } else {
+                                let mut m =
+                                    "На этой порции не осталось новых подходящих карточек"
+                                        .to_string();
+                                if rejected > 0 {
+                                    m.push_str(&format!(
+                                        " (отсеяно фильтрами: {rejected}: {reject_reasons})"
+                                    ));
+                                }
+                                if has_next {
+                                    m.push_str("; можно нажать «Показать ещё».");
+                                } else {
+                                    m.push_str(". Больше результатов нет.");
+                                }
+                                m
+                            };
+                            ui.set_search_message(msg.clone().into());
+                            set_status(&ui, msg);
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "Не удалось загрузить ещё: {e} Можно повторить или изменить запрос."
+                            );
+                            ui.set_search_message(msg.clone().into());
+                            set_status(&ui, msg);
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let runtime = search_runtime.clone();
+        ui.on_cancel_search(move || {
+            let Some(ui) = w.upgrade() else { return };
+            cancel_search_runtime(&runtime);
+            ui.set_search_loading(false);
+            ui.set_search_loading_more(false);
+            ui.set_search_progress("".into());
+            ui.set_search_message(
+                "Поиск отменён. Можно изменить тему или запрос и повторить.".into(),
+            );
+            set_status(&ui, "Поиск отменён");
         });
     }
     {
@@ -1935,13 +2372,22 @@ fn main() -> anyhow::Result<()> {
     {
         let w = ui.as_weak();
         let store = ref_results.clone();
+        let runtime = search_runtime.clone();
+        let session = search_session.clone();
         ui.on_set_search_theme(move |idx| {
             let Some(ui) = w.upgrade() else { return };
             let idx = idx.clamp(0, search::theme_count().saturating_sub(1) as i32);
             let label = search::theme_by_index(idx as usize).label;
+            cancel_search_runtime(&runtime);
+            *session.lock().unwrap() = None;
             ui.set_search_theme(idx);
+            ui.set_search_loading(false);
+            ui.set_search_loading_more(false);
+            ui.set_search_has_more(false);
+            ui.set_search_progress("".into());
             ui.set_search_selected(-1);
             ui.set_search_results(model(std::iter::empty::<RefCard>()));
+            ui.set_search_row_count(0);
             if let Ok(mut g) = store.lock() {
                 g.clear();
             }
@@ -1959,12 +2405,21 @@ fn main() -> anyhow::Result<()> {
     {
         let w = ui.as_weak();
         let store = ref_results.clone();
+        let runtime = search_runtime.clone();
+        let session = search_session.clone();
         ui.on_set_search_source(move |src| {
             let Some(ui) = w.upgrade() else { return };
             let src = if src == 1 { 1 } else { 0 };
+            cancel_search_runtime(&runtime);
+            *session.lock().unwrap() = None;
             ui.set_search_source(src);
+            ui.set_search_loading(false);
+            ui.set_search_loading_more(false);
+            ui.set_search_has_more(false);
+            ui.set_search_progress("".into());
             ui.set_search_selected(-1);
             ui.set_search_results(model(std::iter::empty::<RefCard>()));
+            ui.set_search_row_count(0);
             if let Ok(mut g) = store.lock() {
                 g.clear();
             }
@@ -2023,6 +2478,8 @@ fn main() -> anyhow::Result<()> {
     {
         let w = ui.as_weak();
         let store = ref_results.clone();
+        let runtime = search_runtime.clone();
+        let session = search_session.clone();
         ui.on_paste_ref_from_clipboard(move || {
             enum ClipJob {
                 Bytes(Vec<u8>, Option<String>),
@@ -2030,7 +2487,7 @@ fn main() -> anyhow::Result<()> {
                 Url(String, Option<String>),
             }
             let Some(ui) = w.upgrade() else { return };
-            if ui.get_search_loading() {
+            if ui.get_search_loading() || ui.get_search_loading_more() {
                 return;
             }
             let target: Vec<Rgb> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
@@ -2074,11 +2531,17 @@ fn main() -> anyhow::Result<()> {
                 set_status(&ui, msg);
                 return;
             };
+            cancel_search_runtime(&runtime);
+            *session.lock().unwrap() = None;
             ui.set_search_loading(true);
+            ui.set_search_loading_more(false);
+            ui.set_search_has_more(false);
+            ui.set_search_progress("Чтение картинки из буфера…".into());
             ui.set_search_message("Читаем картинку из буфера…".into());
             set_status(&ui, "Добавляем референс из буфера…");
             let weak = w.clone();
             let store2 = store.clone();
+            let runtime2 = runtime.clone();
             std::thread::spawn(move || {
                 let res: anyhow::Result<RefResult> = (|| {
                     let (bytes, link) = match job {
@@ -2097,18 +2560,25 @@ fn main() -> anyhow::Result<()> {
                 })();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_search_loading(false);
+                    ui.set_search_progress("".into());
+                    {
+                        let mut rt = runtime2.lock().unwrap();
+                        rt.started = None;
+                        rt.cancel = false;
+                    }
                     match res {
                         Ok(r) => {
                             let mut g = store2.lock().unwrap();
                             g.insert(0, r);
-                            g.truncate(6);
                             let cards: Vec<RefCard> =
                                 g.iter().enumerate().map(|(i, r)| ref_card(i, r)).collect();
                             if let Some(first) = g.first() {
                                 set_ref_selected(&ui, first, 0);
                             }
+                            ui.set_search_row_count(g.len().div_ceil(2) as i32);
                             drop(g);
                             ui.set_search_results(model(cards.into_iter()));
+                            ui.set_search_has_more(false);
                             ui.set_search_message(
                                 "Референс из буфера добавлен: палитра извлечена, доступны копирование, сохранение, избранное и перенос в «Круги»."
                                     .into(),

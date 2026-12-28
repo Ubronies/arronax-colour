@@ -314,6 +314,10 @@ export component AppWindow inherits Window {
     in-out property <string> search-query;
     in property <bool> search-loading;
     in property <string> search-message;
+    in property <string> search-progress;
+    in property <bool> search-loading-more;
+    in property <bool> search-has-more;
+    in property <int> search-row-count: 0;
     in property <int> search-selected: -1;
     in property <image> ref-photo;
     in property <string> ref-title;
@@ -359,6 +363,8 @@ export component AppWindow inherits Window {
     callback open-pinterest();
     callback set-search-source(int);
     callback set-search-theme(int);
+    callback load-more-refs();
+    callback cancel-search();
     callback save-pinterest-token();
     callback clear-pinterest-token();
     callback paste-ref-from-clipboard();
@@ -923,7 +929,8 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         height: 37px; spacing: 8px;
                         SearchField { text <=> root.search-query; horizontal-stretch: 1; }
-                        Action { label: root.search-loading ? "Ищем…" : (root.search-source == 1 ? "Найти в Pinterest" : "Найти по палитре"); primary: true; disabled: root.search-loading || root.palette.length == 0; clicked => {root.search-images();} }
+                        if root.search-loading : Action { label: "Отмена"; primary: true; clicked => {root.cancel-search();} }
+                        if !root.search-loading : Action { label: root.search-source == 1 ? "Найти в Pinterest" : "Найти по палитре"; primary: true; disabled: root.palette.length == 0; clicked => {root.search-images();} }
                     }
                     HorizontalLayout {
                         height: 22px; spacing: 6px;
@@ -986,9 +993,10 @@ export component AppWindow inherits Window {
                     Rectangle {
                         vertical-stretch: 1;
                         if root.search-loading : VerticalLayout {
-                            alignment: center; spacing: 8px;
-                            Heading { text: "Ищем изображения…"; horizontal-alignment: center; }
-                            Hint { text: "Загружаем превью и сравниваем их палитры с вашей"; horizontal-alignment: center; }
+                            alignment: center; spacing: 10px;
+                            Heading { text: "Ищем референсы…"; horizontal-alignment: center; }
+                            Hint { text: root.search-progress; font-size: 12px; color: Theme.accent; horizontal-alignment: center; wrap: word-wrap; width: 90%; }
+                            Hint { text: "Обычно 5–15 секунд. Поиск можно отменить кнопкой «Отмена»."; horizontal-alignment: center; wrap: word-wrap; width: 85%; }
                         }
                         if !root.search-loading && root.search-results.length == 0 : VerticalLayout {
                             alignment: center; spacing: 10px;
@@ -1001,25 +1009,34 @@ export component AppWindow inherits Window {
                             if root.search-message != "" : Hint { text: root.search-message; color: Theme.accent; horizontal-alignment: center; wrap: word-wrap; width: 85%; }
                         }
                         if !root.search-loading && root.search-results.length > 0 : VerticalLayout {
-                            spacing: 8px;
-                            HorizontalLayout {
-                                height: (parent.height - 16px) / 3; spacing: 8px;
-                                RefCardView { card: root.search-results[0]; selected: root.search-selected == 0; clicked => {root.select-ref(0);} }
-                                if root.search-results.length > 1 : RefCardView { card: root.search-results[1]; selected: root.search-selected == 1; clicked => {root.select-ref(1);} }
+                            spacing: 6px;
+                            ScrollView {
+                                vertical-stretch: 1;
+                                width: 100%;
+                                VerticalLayout {
+                                    spacing: 8px; padding-right: 6px;
+                                    for row in root.search-row-count : HorizontalLayout {
+                                        height: 86px; spacing: 8px;
+                                        RefCardView { card: root.search-results[row * 2]; selected: root.search-selected == row * 2; clicked => {root.select-ref(row * 2);} }
+                                        if row * 2 + 1 < root.search-results.length : RefCardView { card: root.search-results[row * 2 + 1]; selected: root.search-selected == row * 2 + 1; clicked => {root.select-ref(row * 2 + 1);} }
+                                    }
+                                }
                             }
                             HorizontalLayout {
-                                height: (parent.height - 16px) / 3; spacing: 8px;
-                                if root.search-results.length > 2 : RefCardView { card: root.search-results[2]; selected: root.search-selected == 2; clicked => {root.select-ref(2);} }
-                                if root.search-results.length > 3 : RefCardView { card: root.search-results[3]; selected: root.search-selected == 3; clicked => {root.select-ref(3);} }
-                            }
-                            HorizontalLayout {
-                                height: (parent.height - 16px) / 3; spacing: 8px;
-                                if root.search-results.length > 4 : RefCardView { card: root.search-results[4]; selected: root.search-selected == 4; clicked => {root.select-ref(4);} }
-                                if root.search-results.length > 5 : RefCardView { card: root.search-results[5]; selected: root.search-selected == 5; clicked => {root.select-ref(5);} }
+                                height: 32px; spacing: 8px;
+                                Hint {
+                                    text: root.search-loading-more ? root.search-progress : root.search-message;
+                                    font-size: 11px; horizontal-stretch: 1; vertical-alignment: center;
+                                }
+                                if root.search-has-more : Action {
+                                    label: root.search-loading-more ? "Загружаю…" : "Показать ещё";
+                                    size: 32px; primary: !root.search-loading-more;
+                                    disabled: root.search-loading-more;
+                                    clicked => {root.load-more-refs();}
+                                }
                             }
                         }
                     }
-                    if root.search-message != "" && root.search-results.length > 0 : Hint { text: root.search-message; font-size: 11px; }
                 }
                 VerticalLayout {
                     width: 330px; spacing: 8px;
