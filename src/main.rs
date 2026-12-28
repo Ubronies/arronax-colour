@@ -301,32 +301,80 @@ fn open_image(ui: &AppWindow, path: PathBuf) {
     });
 }
 
-fn export_json(colors: &ModelRc<Swatch>) -> anyhow::Result<bool> {
+fn export_file_name(title: &str) -> String {
+    let clean: String = title
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let clean = clean.trim_matches('_');
+    if clean.is_empty() {
+        "palette.json".into()
+    } else {
+        format!("{clean}.json")
+    }
+}
+
+fn export_colors(title: &str, colors: &ModelRc<Swatch>) -> anyhow::Result<bool> {
     let Some(path) = rfd::FileDialog::new()
         .add_filter("Палитра JSON", &["json"])
-        .set_file_name("palette.json")
+        .set_file_name(export_file_name(title))
         .save_file()
     else {
         return Ok(false);
     };
-    write_export(&path, colors)?;
+    let name = if title.trim().is_empty() {
+        "Палитра"
+    } else {
+        title.trim()
+    };
+    write_export_titled(&path, name, colors)?;
     Ok(true)
 }
 
-fn write_export(path: &std::path::Path, colors: &ModelRc<Swatch>) -> anyhow::Result<()> {
+fn write_export_titled(
+    path: &std::path::Path,
+    title: &str,
+    colors: &ModelRc<Swatch>,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
         "Выберите файл с расширением .json"
     );
-    let palette = PaletteData::from_rgb(
-        "Из изображения",
-        &colors.iter().map(|s| rgb(&s)).collect::<Vec<_>>(),
+    anyhow::ensure!(colors.row_count() > 0, "Нет цветов для экспорта");
+    let library = palette::palettes_path();
+    anyhow::ensure!(
+        path.to_string_lossy().to_lowercase() != library.to_string_lossy().to_lowercase(),
+        "Нельзя перезаписать библиотеку избранного. Выберите другое имя файла."
     );
+    let palette = PaletteData::from_rgb(title, &colors.iter().map(|s| rgb(&s)).collect::<Vec<_>>());
     let json = serde_json::to_vec_pretty(&palette)?;
-    // Экспорт не должен перезаписать библиотеку или другой существующий файл.
-    std::fs::File::create_new(path)?.write_all(&json)?;
+    // Пользователь уже подтвердил перезапись в системном диалоге сохранения.
+    std::fs::write(path, &json)?;
     Ok(())
+}
+
+/// Добавляет палитру в избранное; одинаковый набор цветов дважды не сохраняется.
+fn add_favorite(
+    items: &mut Vec<PaletteData>,
+    title: &str,
+    colors: &[Rgb],
+) -> anyhow::Result<String> {
+    anyhow::ensure!(!colors.is_empty(), "Добавьте цвета перед сохранением");
+    if let Some(existing) = items.iter().find(|p| p.rgb() == colors) {
+        return Ok(format!("«{}» уже в избранном", existing.name));
+    }
+    let name = unique_name(title, items);
+    items.insert(0, PaletteData::from_rgb(&name, colors));
+    Ok(format!("«{name}» добавлено в избранное"))
 }
 
 fn start_check(
@@ -645,18 +693,12 @@ fn main() -> anyhow::Result<()> {
     let w = ui.as_weak();
     ui.on_save_list(move |title, colors| {
         let Some(ui) = w.upgrade() else { return };
-        if colors.row_count() == 0 {
+        let colors: Vec<Rgb> = colors.iter().map(|s| rgb(&s)).collect();
+        if colors.is_empty() {
             set_status(&ui, "Добавьте цвета перед сохранением");
             return;
         }
-        edit_library(&ui, |items| {
-            let name = unique_name(&title, items);
-            items.insert(
-                0,
-                PaletteData::from_rgb(&name, &colors.iter().map(|s| rgb(&s)).collect::<Vec<_>>()),
-            );
-            Ok(format!("«{name}» в сохранённых наборах"))
-        });
+        edit_library(&ui, |items| add_favorite(items, &title, &colors));
     });
     let w = ui.as_weak();
     ui.on_delete_saved(move |idx| {
@@ -674,7 +716,7 @@ fn main() -> anyhow::Result<()> {
                 "Библиотека изменилась. Откройте приложение заново."
             );
             items.remove(idx as usize);
-            Ok(format!("Палитра «{}» удалена", old.name))
+            Ok(format!("«{}» убрано из избранного", old.name))
         });
     });
     let w = ui.as_weak();
@@ -708,8 +750,30 @@ fn main() -> anyhow::Result<()> {
         if ui.get_extracted().row_count() == 0 {
             return;
         }
-        match export_json(&ui.get_extracted()) {
+        match export_colors("Из изображения", &ui.get_extracted()) {
             Ok(true) => set_status(&ui, "Палитра экспортирована в JSON"),
+            Ok(false) => {}
+            Err(e) => set_status(
+                &ui,
+                format!("Не удалось создать файл. Выберите новое имя. {e}"),
+            ),
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_export_list(move |title, colors| {
+        let Some(ui) = w.upgrade() else { return };
+        if colors.row_count() == 0 {
+            return;
+        }
+        match export_colors(title.as_str(), &colors) {
+            Ok(true) => set_status(
+                &ui,
+                if title.trim().is_empty() {
+                    "Палитра экспортирована в JSON".to_string()
+                } else {
+                    format!("Палитра «{title}» экспортирована в JSON")
+                },
+            ),
             Ok(false) => {}
             Err(e) => set_status(
                 &ui,
@@ -854,11 +918,17 @@ mod tests {
     fn export_has_hex_and_does_not_overwrite_files() {
         let path = std::env::temp_dir().join(format!("arronax-export-{}.json", std::process::id()));
         let colors = model([Rgb::new(1, 2, 3)].into_iter().map(swatch));
-        write_export(&path, &colors).unwrap();
-        assert!(write_export(&path, &ModelRc::default()).is_err());
+        write_export_titled(&path, "Из изображения", &colors).unwrap();
+        assert!(write_export_titled(&path, "x", &ModelRc::default()).is_err());
         let data: PaletteData = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        std::fs::remove_file(path).unwrap();
         assert_eq!(data.colors, ["#010203"]);
+        // Повторный экспорт в тот же файл заменяет его после подтверждения в диалоге.
+        write_export_titled(&path, "Новое имя", &colors).unwrap();
+        let data: PaletteData = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(data.name, "Новое имя");
+        let lib = palette::palettes_path();
+        assert!(write_export_titled(&lib, "x", &colors).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -870,6 +940,44 @@ mod tests {
         assert_eq!(colors, old);
         append_colors(&mut colors, &[extra[0], extra[0], old[0]]).unwrap();
         assert_eq!(colors.len(), 8);
+    }
+
+    #[test]
+    fn favorites_are_added_once_and_survive_reload() {
+        let mut items = vec![PaletteData::from_rgb("Закат", &[])];
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let msg = add_favorite(&mut items, "Закат", &colors).unwrap();
+        assert_eq!(msg, "«Закат 1» добавлено в избранное");
+        assert_eq!(items.len(), 2);
+        let dup = add_favorite(&mut items, "Другое имя", &colors).unwrap();
+        assert!(dup.contains("уже в избранном"));
+        assert_eq!(items.len(), 2);
+        let other = [Rgb::new(9, 9, 9)];
+        assert_eq!(
+            add_favorite(&mut items, "", &other).unwrap(),
+            "«Моя палитра 1» добавлено в избранное"
+        );
+        assert!(add_favorite(&mut items, "Пусто", &[]).is_err());
+        let path = std::env::temp_dir().join(format!("arronax-fav-{}.json", std::process::id()));
+        palette::save_all(&path, &items).unwrap();
+        assert_eq!(palette::load_saved(&path).unwrap(), items);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn export_uses_title_and_refuses_bad_extension() {
+        let path =
+            std::env::temp_dir().join(format!("arronax-export-title-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let colors = model([Rgb::new(10, 20, 30)].into_iter().map(swatch));
+        write_export_titled(&path, "Моё избранное", &colors).unwrap();
+        let data: PaletteData = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(data.name, "Моё избранное");
+        assert_eq!(data.colors, ["#0A141E"]);
+        assert!(write_export_titled(std::path::Path::new("bad.txt"), "x", &colors).is_err());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(export_file_name("Моя палитра 1"), "Моя_палитра_1.json");
+        assert_eq!(export_file_name("  "), "palette.json");
     }
 
     #[test]
