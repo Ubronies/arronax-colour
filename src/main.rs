@@ -823,6 +823,31 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Большая иконка панели задач и Alt-Tab: winit ставит её отдельно от иконки окна.
+    let weak_icon = ui.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(120), move || {
+        let Some(ui) = weak_icon.upgrade() else {
+            return;
+        };
+        let Ok(img) = image::load_from_memory(include_bytes!("../assets/app-icon.png")) else {
+            return;
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = (rgba.width(), rgba.height());
+        if let Ok(icon) = slint::winit_030::winit::window::Icon::from_rgba(rgba.into_raw(), w, h) {
+            #[cfg(windows)]
+            {
+                use slint::winit_030::winit::platform::windows::WindowExtWindows;
+                ui.window()
+                    .with_winit_window(move |window| window.set_taskbar_icon(Some(icon)));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (ui, icon);
+            }
+        }
+    });
+
     // Таймер работает в потоке интерфейса, где разрешён доступ к Weak<AppWindow>.
     let weak = ui.as_weak();
     slint::Timer::single_shot(Duration::from_secs(3), move || {

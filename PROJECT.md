@@ -1,6 +1,6 @@
 # Arronax Colour
 
-Arronax Colour 0.4.0 — приложение для Windows на Rust и Slint. В нём можно выбрать или сгенерировать набор, собрать палитру на круге, извлечь цвета из изображения, добавить палитру в избранное и экспортировать её в JSON. Инструкция и снимки всех трёх режимов есть в [README](README.md).
+Arronax Colour 0.5.0 — приложение для Windows на Rust и Slint с иконкой, установщиком для текущего пользователя. В нём можно выбрать или сгенерировать набор, собрать палитру на круге, извлечь цвета из изображения, добавить палитру в избранное и экспортировать её в JSON. Инструкция и снимки всех трёх режимов есть в [README](README.md).
 
 ## Исходники и данные
 
@@ -14,7 +14,10 @@ Arronax Colour 0.4.0 — приложение для Windows на Rust и Slint.
 | [src/generator.rs](src/generator.rs) | Пять тем, выбор тонов и светлоты, закрепление цветов |
 | [src/extract.rs](src/extract.rs) | Выборка пикселей, k-means++, объединение близких оттенков и расчёт долей |
 | [src/palette.rs](src/palette.rs) | 16 пресетов, чтение и атомарная запись библиотеки |
-| [src/update.rs](src/update.rs) | Проверка GitHub Releases, сравнение версий, загрузка и замена EXE |
+| [src/update.rs](src/update.rs) | Проверка GitHub Releases, сравнение версий, загрузка и замена EXE (в том числе установленного в `%LOCALAPPDATA%\Programs\ArronaxColour`) |
+| [build.rs](build.rs) | Сборка Slint, иконка EXE и VERSIONINFO (версия, компания Rusty Inc) |
+| [assets/arronax-colour.ico](assets/arronax-colour.ico), [assets/app-icon.png](assets/app-icon.png), [tools/make-icon.ps1](tools/make-icon.ps1) | Многоразмерная иконка 16–256 px, PNG для окна и генератор |
+| [installer/arronax-colour.iss](installer/arronax-colour.iss) | Inno Setup: установка без админских прав в `%LOCALAPPDATA%\Programs\ArronaxColour`, ярлыки в «Пуск» → `Rusty Inc`, удаление и запись в «Программы и компоненты» |
 
 Библиотека находится в `%APPDATA%\ArronaxColour\palettes.json`. Для проверки записи и удаления задавайте отдельный `APPDATA` только для тестового процесса. В приложении нет токена GitHub.
 

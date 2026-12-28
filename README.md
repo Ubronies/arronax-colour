@@ -2,9 +2,17 @@
 
 Приложение для Windows, в котором можно собрать палитру до восьми цветов, подобрать гармонию на цветовом круге или взять оттенки с фотографии. Обработка изображений происходит на компьютере.
 
-[Скачать для Windows](https://github.com/Ubronies/arronax-colour/releases/latest/download/arronax-colour.exe) · [Все версии и ZIP-архивы](https://github.com/Ubronies/arronax-colour/releases)
+[Скачать установщик](https://github.com/Ubronies/arronax-colour/releases/latest) · [Портативный EXE](https://github.com/Ubronies/arronax-colour/releases/latest/download/arronax-colour.exe) · [Все версии](https://github.com/Ubronies/arronax-colour/releases)
 
-Запустите `arronax-colour.exe`. Установка не нужна. Если скачали ZIP, сначала распакуйте архив.
+## Установка
+
+Запустите `ArronaxColour-Setup-0.5.0.exe` — права администратора не нужны. Установщик ставит приложение для текущего пользователя:
+
+- программа: `%LOCALAPPDATA%\Programs\ArronaxColour\arronax-colour.exe`;
+- ярлыки: «Пуск» → `Rusty Inc` → `Arronax Colour` и `Удалить Arronax Colour`; по желанию — ярлык на рабочем столе;
+- запись в «Программы и компоненты» текущего пользователя.
+
+Удаление — через «Удалить Arronax Colour» в той же папке «Пуск» или «Программы и компоненты». Избранное и настройки в `%APPDATA%\ArronaxColour\` при удалении сохраняются. Автообновление установленной копии заменяет EXE в папке установки и перезапускает её. Портативный вариант: скачайте `arronax-colour.exe` и запустите без установки; если скачали ZIP, сначала распакуйте архив.
 
 ## Наборы
 
@@ -60,5 +68,6 @@ cargo build --release
 - [Интерфейс Slint](ui/main.slint) и [обработчики Rust](src/main.rs).
 - [Цветовые модели и гармонии](src/color.rs), [генератор](src/generator.rs) и [библиотека палитр](src/palette.rs).
 - [Извлечение цветов](src/extract.rs) и [обновление из GitHub Releases](src/update.rs).
+- [Иконка](assets/arronax-colour.ico) и [генератор иконки](tools/make-icon.ps1), [установщик Inno Setup](installer/arronax-colour.iss), [ресурсы сборки](build.rs).
 
 [Лицензия MIT](LICENSE)
