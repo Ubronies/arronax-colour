@@ -43,6 +43,7 @@ fn main() {
                VALUE \"FileVersion\", \"{version}\"\r\n\
                VALUE \"InternalName\", \"arronax-colour\"\r\n\
                VALUE \"OriginalFilename\", \"arronax-colour.exe\"\r\n\
+               VALUE \"LegalCopyright\", \"Copyright (c) Rusty Inc\"\r\n\
                VALUE \"ProductName\", \"Arronax Colour\"\r\n\
                VALUE \"ProductVersion\", \"{version}\"\r\n\
              END\r\n\

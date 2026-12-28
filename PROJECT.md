@@ -1,6 +1,6 @@
 # Arronax Colour
 
-Arronax Colour 0.8.0 — приложение для Windows на Rust и Slint с иконкой, установщиком для текущего пользователя, автообновлением через установщик, миграцией старых переносимых копий, вставкой картинок `Ctrl+V` из любого режима и перетаскиванием изображений из Проводника и браузеров. В нём можно выбрать или сгенерировать набор, собрать палитру на круге, извлечь цвета из изображения, добавить палитру в избранное и экспортировать её в JSON. Инструкция и снимки всех трёх режимов есть в [README](README.md).
+Arronax Colour 0.9.0 — приложение для Windows на Rust и Slint с иконкой, установщиком для текущего пользователя, автообновлением через установщик, миграцией старых переносимых копий, вставкой картинок `Ctrl+V` из любого режима и перетаскиванием изображений из Проводника и браузеров. Версия 0.9.0 убирает PowerShell-скрипты из миграции, удаления и автообновления (нативные Win32 API) для снижения ложных срабатываний антивирусов. В нём можно выбрать или сгенерировать набор, собрать палитру на круге, извлечь цвета из изображения, добавить палитру в избранное и экспортировать её в JSON. Инструкция и снимки всех трёх режимов есть в [README](README.md).
 
 ## Исходники и данные
 
@@ -9,14 +9,14 @@ Arronax Colour 0.8.0 — приложение для Windows на Rust и Slint 
 | Файл | Назначение |
 | --- | --- |
 | [ui/main.slint](ui/main.slint) | Навигация, галерея и «Избранное», редактор с маркерами гармонии и связями на круге, просмотр изображения, адаптивная сетка гармоний и строка статуса |
-| [src/main.rs](src/main.rs) | Обработчики, Adobe-подобный подбор комплекта, модель палитр, избранное без дублей, отрисовка круга 1024 px, буфер обмена (текст и картинки через arboard), Ctrl+V из любого режима, обработка drop и загрузка по URL, диалоги, экспорт JSON, миграция переносимой копии в папку пользователя и `--uninstall` |
+| [src/main.rs](src/main.rs) | Обработчики, Adobe-подобный подбор комплекта, модель палитр, избранное без дублей, отрисовка круга 1024 px, буфер обмена (arboard), Ctrl+V из любого режима, обработка drop и загрузка по URL, диалоги, экспорт JSON, миграция переносимой копии и `--uninstall` на нативных Win32 API (COM-ярлыки, реестр, SHChangeNotify) без PowerShell |
 | [src/drop_target.rs](src/drop_target.rs) | Собственный OLE IDropTarget (windows 0.62): CF_HDROP, PNG, CF_DIB, HTML Format, URL, text/uri-list; заменяет cf_HDROP-обработчик winit и передаёт события в UI через канал |
 | [src/dropdata.rs](src/dropdata.rs) | Чистый разбор drop: HTML `<img src>`, относительные URL, data-URI base64, конвертация CF_DIB→BMP, `file://`-пути; тесты |
 | [src/color.rs](src/color.rs) | HEX, RGB, HSV, HSL, переход в OKLab и шесть гармоний (включая квадрат и прямоугольник) |
 | [src/generator.rs](src/generator.rs) | Пять тем, выбор тонов и светлоты, закрепление цветов |
 | [src/extract.rs](src/extract.rs) | Выборка пикселей, k-means++, объединение близких оттенков и расчёт долей |
 | [src/palette.rs](src/palette.rs) | 16 пресетов, чтение и атомарная запись библиотеки |
-| [src/update.rs](src/update.rs) | Проверка GitHub Releases, выбор установщика `ArronaxColour-Setup-*.exe` (тихое обновление/миграция) или запасная замена EXE; пути установки в `%LOCALAPPDATA%\Programs\ArronaxColour` |
+| [src/update.rs](src/update.rs) | Проверка GitHub Releases, выбор установщика `ArronaxColour-Setup-*.exe` и прямой запуск с `/VERYSILENT /CLOSEAPPLICATIONS /AUTORESTART=1` (без PowerShell), fallback — запуск скачанного EXE из временной папки; пути установки в `%LOCALAPPDATA%\Programs\ArronaxColour` |
 | [build.rs](build.rs) | Сборка Slint, иконка EXE и VERSIONINFO (версия, компания Rusty Inc) |
 | [assets/arronax-colour.ico](assets/arronax-colour.ico), [assets/app-icon.png](assets/app-icon.png), [tools/make-icon.ps1](tools/make-icon.ps1) | Многоразмерная иконка 16–256 px, PNG для окна и генератор |
 | [installer/arronax-colour.iss](installer/arronax-colour.iss) | Inno Setup: установка без админских прав в `%LOCALAPPDATA%\Programs\ArronaxColour`, ярлыки в «Пуск» → `Rusty Inc`, удаление и запись в «Программы и компоненты» |

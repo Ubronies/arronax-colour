@@ -176,62 +176,35 @@ fn download(url: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn spawn_hidden_ps(script_path: &Path) -> Result<()> {
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-WindowStyle",
-        "Hidden",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-    ])
-    .arg(script_path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.spawn()
-        .context("Не удалось запустить установку обновления")?;
-    Ok(())
+/// Аргументы тихой установки/обновления. `/AUTORESTART=1` заставляет установщик
+/// запустить приложение после установки (см. [Run] в installer/arronax-colour.iss).
+pub fn installer_args() -> [&'static str; 5] {
+    [
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        "/AUTORESTART=1",
+    ]
 }
 
-/// Скачивает установщик из релиза и запускает тихое обновление/миграцию после выхода приложения.
-/// Если установщика в релизе нет — заменяет текущий EXE (совместимость со старыми релизами).
+/// Скачивает установщик из релиза и запускает его напрямую (без PowerShell и скриптов).
+/// Установщик сам закрывает работающее приложение (CloseApplications), обновляет файлы,
+/// ярлыки, запись в «Программы и компоненты» и перезапускает приложение.
+/// Если установщика в релизе нет — запускает скачанный EXE из временной папки.
 pub fn download_and_install(info: &ReleaseInfo) -> Result<()> {
-    let current = std::env::current_exe().context("Не удалось определить путь к программе")?;
     let dir = std::env::temp_dir().join(format!("arronax-colour-update-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let quote = |p: &Path| p.to_string_lossy().replace('\'', "''");
 
     if let Some(url) = info.installer_url.as_deref() {
         let data = download(url).context("Не удалось скачать установщик обновления")?;
         let setup = dir.join("ArronaxColour-Setup.exe");
         std::fs::write(&setup, &data)?;
-        let installed = installed_exe();
-        let script_path = dir.join("install.ps1");
-        let script = format!(
-            "$ErrorActionPreference = 'SilentlyContinue'\r\n\
-             Wait-Process -Id {pid} -Timeout 60\r\n\
-             Start-Sleep -Milliseconds 500\r\n\
-             $setup = '{setup}'\r\n\
-             $installed = '{installed}'\r\n\
-             $cur = '{cur}'\r\n\
-             Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait\r\n\
-             Start-Sleep -Milliseconds 600\r\n\
-             if (Test-Path -LiteralPath $installed) {{ Start-Process -FilePath $installed }} elseif (Test-Path -LiteralPath $cur) {{ Start-Process -FilePath $cur }}\r\n\
-             Remove-Item -LiteralPath $setup -Force\r\n\
-             if (Test-Path \"$env:SystemRoot\\System32\\ie4uinit.exe\") {{ Start-Process -FilePath \"$env:SystemRoot\\System32\\ie4uinit.exe\" -ArgumentList '-show' -WindowStyle Hidden -Wait }}\r\n\
-             Remove-Item -LiteralPath $PSCommandPath -Force\r\n\
-             Remove-Item -LiteralPath (Split-Path $PSCommandPath) -Force\r\n",
-            pid = std::process::id(),
-            setup = quote(&setup),
-            installed = quote(&installed),
-            cur = quote(&current),
-        );
-        std::fs::write(&script_path, script)?;
-        return spawn_hidden_ps(&script_path);
+        let mut cmd = std::process::Command::new(&setup);
+        cmd.args(installer_args());
+        cmd.spawn()
+            .context("Не удалось запустить установщик обновления")?;
+        return Ok(());
     }
 
     let url = info
@@ -241,25 +214,10 @@ pub fn download_and_install(info: &ReleaseInfo) -> Result<()> {
     let data = download(url)?;
     let new_exe = dir.join(EXE_ASSET);
     std::fs::write(&new_exe, &data)?;
-    let script_path = dir.join("install.ps1");
-    let script = format!(
-        "$ErrorActionPreference = 'SilentlyContinue'\r\n\
-         Wait-Process -Id {pid} -Timeout 60\r\n\
-         Start-Sleep -Milliseconds 400\r\n\
-         $new = '{new}'\r\n\
-         $cur = '{cur}'\r\n\
-         $copied = $false\r\n\
-         try {{ Copy-Item -LiteralPath $new -Destination $cur -Force -ErrorAction Stop; $copied = $true }} catch {{}}\r\n\
-         if ($copied) {{ Start-Process -FilePath $cur }} else {{ Start-Process -FilePath $new }}\r\n\
-         if ($copied) {{ Remove-Item -LiteralPath $new -Force }}\r\n\
-         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n\
-         Remove-Item -LiteralPath (Split-Path $PSCommandPath) -Force -ErrorAction SilentlyContinue\r\n",
-        pid = std::process::id(),
-        new = quote(&new_exe),
-        cur = quote(&current),
-    );
-    std::fs::write(&script_path, script)?;
-    spawn_hidden_ps(&script_path)
+    std::process::Command::new(&new_exe)
+        .spawn()
+        .context("Не удалось запустить новую версию")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -318,6 +276,12 @@ mod tests {
         assert!(is_installer_asset("ArronaxColour-Setup.exe"));
         assert!(!is_installer_asset("ArronaxColour-Setup.zip"));
         assert!(!is_installer_asset("ArronaxColour-Setup-.exe"));
+        let args = installer_args();
+        assert!(args.contains(&"/VERYSILENT"));
+        assert!(args.contains(&"/SUPPRESSMSGBOXES"));
+        assert!(args.contains(&"/NORESTART"));
+        assert!(args.contains(&"/CLOSEAPPLICATIONS"));
+        assert!(args.contains(&"/AUTORESTART=1"));
     }
 
     #[test]

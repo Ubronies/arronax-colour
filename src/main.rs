@@ -865,23 +865,6 @@ fn setup_editor(ui: &AppWindow) {
     });
 }
 
-#[cfg(windows)]
-fn hidden_powershell(script_path: &std::path::Path) -> std::process::Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-WindowStyle",
-        "Hidden",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-    ])
-    .arg(script_path)
-    .creation_flags(0x08000000);
-    cmd
-}
-
 fn log_migration_error(text: &str) {
     if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
         let dir = PathBuf::from(dir).join("ArronaxColour");
@@ -890,10 +873,161 @@ fn log_migration_error(text: &str) {
     }
 }
 
+#[cfg(windows)]
+fn wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn start_menu_rusty_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Rusty Inc")
+}
+
+/// Создаёт .lnk через COM (IShellLinkW + IPersistFile) без внешних скриптов.
+#[cfg(windows)]
+fn create_shortcut(
+    lnk_path: &std::path::Path,
+    target: &std::path::Path,
+    args: &str,
+    workdir: &std::path::Path,
+    description: &str,
+) -> anyhow::Result<()> {
+    use windows::core::{Interface, BSTR, GUID, PCWSTR};
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::IShellLinkW;
+    if let Some(parent) = lnk_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let clsid = GUID {
+        data1: 0x0002_1401,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)
+            .context("Не удалось создать ярлык (IShellLinkW)")?;
+        let target_s = target.to_string_lossy();
+        let dir_s = workdir.to_string_lossy();
+        link.SetPath(&BSTR::from(target_s.as_ref()))?;
+        link.SetWorkingDirectory(&BSTR::from(dir_s.as_ref()))?;
+        if !args.is_empty() {
+            link.SetArguments(&BSTR::from(args))?;
+        }
+        link.SetIconLocation(&BSTR::from(target_s.as_ref()), 0)?;
+        link.SetDescription(&BSTR::from(description))?;
+        let persist: IPersistFile = link.cast()?;
+        let w = wide_str(&lnk_path.to_string_lossy());
+        persist.Save(PCWSTR(w.as_ptr()), true)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_install_registry(dir: &std::path::Path, target: &std::path::Path) -> anyhow::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    let sub = wide_str(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E4B8D3A-6C21-4F6B-9E2A-3A5C1D9B7F50}_is1",
+    );
+    let mut key = HKEY::default();
+    let err = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        )
+    };
+    anyhow::ensure!(err.0 == 0, "Не удалось открыть раздел реестра установки");
+    let result = (|| -> anyhow::Result<()> {
+        let set_sz = |name: &str, value: &str| -> anyhow::Result<()> {
+            let n = wide_str(name);
+            let v = wide_str(value);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    v.as_ptr() as *const u8,
+                    v.len() * std::mem::size_of::<u16>(),
+                )
+            };
+            let e = unsafe { RegSetValueExW(key, PCWSTR(n.as_ptr()), None, REG_SZ, Some(bytes)) };
+            anyhow::ensure!(e.0 == 0, "Ошибка записи параметра реестра {name}");
+            Ok(())
+        };
+        let set_dw = |name: &str, value: u32| -> anyhow::Result<()> {
+            let n = wide_str(name);
+            let bytes = value.to_le_bytes();
+            let e =
+                unsafe { RegSetValueExW(key, PCWSTR(n.as_ptr()), None, REG_DWORD, Some(&bytes)) };
+            anyhow::ensure!(e.0 == 0, "Ошибка записи параметра реестра {name}");
+            Ok(())
+        };
+        set_sz("DisplayName", "Arronax Colour")?;
+        set_sz("DisplayVersion", VERSION)?;
+        set_sz("Publisher", "Rusty Inc")?;
+        set_sz("InstallLocation", &dir.to_string_lossy())?;
+        set_sz("DisplayIcon", &format!("{},0", target.to_string_lossy()))?;
+        set_sz(
+            "UninstallString",
+            &format!("\"{}\" --uninstall", target.to_string_lossy()),
+        )?;
+        set_dw("NoModify", 1)?;
+        set_dw("NoRepair", 1)?;
+        Ok(())
+    })();
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn delete_install_registry() {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+    let sub = wide_str(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E4B8D3A-6C21-4F6B-9E2A-3A5C1D9B7F50}_is1",
+    );
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()));
+    }
+}
+
+#[cfg(windows)]
+fn notify_shell_dir(dir: &std::path::Path) {
+    use windows::Win32::UI::Shell::{
+        SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEDIR, SHCNF_IDLIST, SHCNF_PATHW,
+    };
+    let w = wide_str(&dir.to_string_lossy());
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEDIR,
+            SHCNF_PATHW,
+            Some(w.as_ptr() as *const std::ffi::c_void),
+            None,
+        );
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+}
+
 /// Копирует переносимую/обновлённую копию в папку пользователя, создаёт ярлыки «Пуск» → Rusty Inc
-/// и запись в «Программы и компоненты», чтобы автообновление старых копий завершалось установкой.
+/// и запись в «Программы и компоненты» нативными Win32 API (без PowerShell и скриптов).
 #[cfg(windows)]
 fn migrate_to_install(current: &std::path::Path) -> anyhow::Result<()> {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     let dir = update::install_dir();
     let target = update::installed_exe();
     std::fs::create_dir_all(&dir).context("Не удалось создать папку установки")?;
@@ -904,86 +1038,72 @@ fn migrate_to_install(current: &std::path::Path) -> anyhow::Result<()> {
         std::fs::rename(&tmp, &target)
             .context("Не удалось заменить программу в папке установки")?;
     }
-    let target_s = target.to_string_lossy().replace('\'', "''");
-    let dir_s = dir.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "\u{feff}$ErrorActionPreference = 'Stop'\r\n\
-         $shell = New-Object -ComObject WScript.Shell\r\n\
-         $folder = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Rusty Inc'\r\n\
-         New-Item -ItemType Directory -Force -Path $folder | Out-Null\r\n\
-         $lnk = $shell.CreateShortcut((Join-Path $folder 'Arronax Colour.lnk'))\r\n\
-         $lnk.TargetPath = '{target}'\r\n\
-         $lnk.WorkingDirectory = '{dir}'\r\n\
-         $lnk.IconLocation = '{target},0'\r\n\
-         $lnk.Save()\r\n\
-         $un = $shell.CreateShortcut((Join-Path $folder 'Удалить Arronax Colour.lnk'))\r\n\
-         $un.TargetPath = '{target}'\r\n\
-         $un.Arguments = '--uninstall'\r\n\
-         $un.WorkingDirectory = '{dir}'\r\n\
-         $un.IconLocation = '{target},0'\r\n\
-         $un.Save()\r\n\
-         $key = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{7E4B8D3A-6C21-4F6B-9E2A-3A5C1D9B7F50}}_is1'\r\n\
-         New-Item -Path $key -Force | Out-Null\r\n\
-         Set-ItemProperty -Path $key -Name DisplayName -Value 'Arronax Colour'\r\n\
-         Set-ItemProperty -Path $key -Name DisplayVersion -Value '{version}'\r\n\
-         Set-ItemProperty -Path $key -Name Publisher -Value 'Rusty Inc'\r\n\
-         Set-ItemProperty -Path $key -Name InstallLocation -Value '{dir}'\r\n\
-         Set-ItemProperty -Path $key -Name DisplayIcon -Value '{target},0'\r\n\
-         Set-ItemProperty -Path $key -Name UninstallString -Value ('\"' + '{target}' + '\" --uninstall')\r\n\
-         Set-ItemProperty -Path $key -Name NoModify -Value 1 -Type DWord\r\n\
-         Set-ItemProperty -Path $key -Name NoRepair -Value 1 -Type DWord\r\n\
-         if (Test-Path \"$env:SystemRoot\\System32\\ie4uinit.exe\") {{ Start-Process -FilePath \"$env:SystemRoot\\System32\\ie4uinit.exe\" -ArgumentList '-show' -WindowStyle Hidden -Wait }}\r\n\
-         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n\
-         Remove-Item -LiteralPath (Split-Path $PSCommandPath) -Force -ErrorAction SilentlyContinue\r\n",
-        target = target_s,
-        dir = dir_s,
-        version = VERSION,
-    );
-    let task_dir =
-        std::env::temp_dir().join(format!("arronax-colour-migrate-{}", std::process::id()));
-    std::fs::create_dir_all(&task_dir)?;
-    let script_path = task_dir.join("migrate.ps1");
-    std::fs::write(&script_path, script)?;
-    let status = hidden_powershell(&script_path)
-        .status()
-        .context("Не удалось запустить миграцию установки")?;
-    anyhow::ensure!(
-        status.success(),
-        "Не удалось создать ярлыки и запись установки"
-    );
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let folder = start_menu_rusty_dir();
+    create_shortcut(
+        &folder.join("Arronax Colour.lnk"),
+        &target,
+        "",
+        &dir,
+        "Arronax Colour",
+    )?;
+    create_shortcut(
+        &folder.join("Удалить Arronax Colour.lnk"),
+        &target,
+        "--uninstall",
+        &dir,
+        "Удалить Arronax Colour",
+    )?;
+    write_install_registry(&dir, &target)?;
+    notify_shell_dir(&folder);
     Ok(())
 }
 
-/// Удаление установленной копии, ярлыков и записи «Программы и компоненты».
+/// Удаление установленной копии, ярлыков и записи «Программы и компоненты» без внешних скриптов.
 /// Пользовательские палитры в %APPDATA%\ArronaxColour сохраняются.
 #[cfg(windows)]
 fn run_uninstall() -> anyhow::Result<()> {
     let dir = update::install_dir();
-    let dir_s = dir.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "\u{feff}$ErrorActionPreference = 'SilentlyContinue'\r\n\
-         Wait-Process -Id {pid} -Timeout 60\r\n\
-         Start-Sleep -Milliseconds 800\r\n\
-         Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Rusty Inc\\Arronax Colour.lnk') -Force\r\n\
-         Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Rusty Inc\\Удалить Arronax Colour.lnk') -Force\r\n\
-         $desktop = [Environment]::GetFolderPath('Desktop')\r\n\
-         Remove-Item -LiteralPath (Join-Path $desktop 'Arronax Colour.lnk') -Force\r\n\
-         Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{7E4B8D3A-6C21-4F6B-9E2A-3A5C1D9B7F50}}_is1' -Recurse -Force\r\n\
-         for ($i = 0; $i -lt 12; $i++) {{ Remove-Item -LiteralPath '{dir}' -Recurse -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath '{dir}')) {{ break }}; Start-Sleep -Milliseconds 500 }}\r\n\
-         if (Test-Path \"$env:SystemRoot\\System32\\ie4uinit.exe\") {{ Start-Process -FilePath \"$env:SystemRoot\\System32\\ie4uinit.exe\" -ArgumentList '-show' -WindowStyle Hidden -Wait }}\r\n\
-         Remove-Item -LiteralPath $PSCommandPath -Force\r\n\
-         Remove-Item -LiteralPath (Split-Path $PSCommandPath) -Force\r\n",
-        pid = std::process::id(),
-        dir = dir_s,
-    );
-    let task_dir =
-        std::env::temp_dir().join(format!("arronax-colour-uninstall-{}", std::process::id()));
-    std::fs::create_dir_all(&task_dir)?;
-    let script_path = task_dir.join("uninstall.ps1");
-    std::fs::write(&script_path, script)?;
-    hidden_powershell(&script_path)
-        .spawn()
-        .context("Не удалось запустить удаление")?;
+    let folder = start_menu_rusty_dir();
+    let _ = std::fs::remove_file(folder.join("Arronax Colour.lnk"));
+    let _ = std::fs::remove_file(folder.join("Удалить Arronax Colour.lnk"));
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let _ = std::fs::remove_file(
+            PathBuf::from(profile)
+                .join("Desktop")
+                .join("Arronax Colour.lnk"),
+        );
+    }
+    delete_install_registry();
+
+    // Запущенный EXE нельзя удалить напрямую: уносим его во временную папку, затем удаляем папку установки.
+    let mut moved = None;
+    if let Ok(cur) = std::env::current_exe() {
+        if update::same_path(cur.parent().unwrap_or(std::path::Path::new("")), &dir) {
+            let tmp =
+                std::env::temp_dir().join(format!("arronax-colour-old-{}.exe", std::process::id()));
+            if std::fs::rename(&cur, &tmp).is_ok() {
+                moved = Some(tmp);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Some(tmp) = moved {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+        let w = wide_str(&tmp.to_string_lossy());
+        // Пытаемся попросить Windows удалить временный файл при перезагрузке (может требовать прав).
+        unsafe {
+            let _ = MoveFileExW(
+                PCWSTR(w.as_ptr()),
+                PCWSTR::null(),
+                MOVEFILE_DELAY_UNTIL_REBOOT,
+            );
+        }
+    }
+    notify_shell_dir(&folder);
     Ok(())
 }
 
