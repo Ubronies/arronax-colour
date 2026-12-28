@@ -1,0 +1,35 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "id": "owner-standard",
+      "name": "Правила проекта",
+      "command": "node C:/Scripts/standards/agent-rules/tools/standard.mjs status --project .",
+      "icon": "configure",
+      "runOnWorktreeCreate": false
+    },
+    {
+      "id": "owner-check-0",
+      "name": "Тесты · cargo test",
+      "command": "cargo test",
+      "icon": "test",
+      "runOnWorktreeCreate": false
+    },
+    {
+      "id": "team-toggle",
+      "name": "Команда · Авто ⇄ Соло",
+      "command": "node C:/Users/User/.t3/team-mode/mode.cjs ArronaxColour toggle",
+      "icon": "configure",
+      "runOnWorktreeCreate": false,
+      "runOnSettle": false
+    },
+    {
+      "id": "team-status",
+      "name": "Команда · показать режим",
+      "command": "node C:/Users/User/.t3/team-mode/mode.cjs ArronaxColour status",
+      "icon": "configure",
+      "runOnWorktreeCreate": false,
+      "runOnSettle": false
+    }
+  ]
+}
