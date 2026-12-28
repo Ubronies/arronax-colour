@@ -1,40 +1,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod color;
+mod extract;
+mod generator;
 mod palette;
 mod update;
 
 slint::include_modules!();
 
 use color::Rgb;
-use palette::Palette as PaletteData;
-use slint::{Image, ModelRc, SharedPixelBuffer, VecModel};
-use std::cell::RefCell;
+use palette::{Palette as PaletteData, MAX_COLORS};
+use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+use slint::{Image, Model, ModelRc, SharedPixelBuffer, VecModel};
 use std::io::Write;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const WHEEL: u32 = 220;
+const WHEEL: u32 = 768;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-struct State {
-    color: Rgb,
-    palette: Vec<Rgb>,
-    saved: Vec<PaletteData>,
-    photo: Option<PathBuf>,
-}
-
-impl State {
-    fn new() -> Self {
-        let presets = palette::presets();
-        let color = Rgb::new(124, 92, 255);
-        let palette = presets.first().map(|p| p.rgb()).unwrap_or_default();
-        let saved = palette::load_saved(&palette::palettes_path());
-        Self { color, palette, saved, photo: None }
-    }
-}
+const HARMONIES: [(&str, &str); 5] = [
+    ("Комплементарная", "complementary"),
+    ("Аналоговая", "analogous"),
+    ("Триада", "triadic"),
+    ("Сплит", "split"),
+    ("Тетрада", "tetradic"),
+];
 
 fn wheel_image() -> Image {
     let n = WHEEL;
@@ -48,13 +39,13 @@ fn wheel_image() -> Image {
             let dy = y as f32 - c;
             let d = (dx * dx + dy * dy).sqrt();
             let i = ((y * n + x) as usize) * 4;
-            if d <= radius {
+            if d <= radius + 1.0 {
                 let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
                 let rgb = Rgb::from_hsv(hue, (d / radius).min(1.0), 1.0);
                 bytes[i] = rgb.r;
                 bytes[i + 1] = rgb.g;
                 bytes[i + 2] = rgb.b;
-                bytes[i + 3] = 255;
+                bytes[i + 3] = ((radius + 1.0 - d).min(1.0) * 255.0) as u8;
             }
         }
     }
@@ -67,82 +58,226 @@ fn rgba_to_slint(img: &image::RgbaImage) -> Image {
     Image::from_rgba8(buf)
 }
 
-fn swatch_model(colors: &[Rgb]) -> ModelRc<Swatch> {
-    let rows: Vec<Swatch> = colors
-        .iter()
-        .map(|c| Swatch { hex: c.to_hex().into(), color: c.to_slint() })
-        .collect();
-    ModelRc::new(VecModel::from(rows))
+fn model<T: Clone + 'static>(rows: impl Iterator<Item = T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(rows.collect::<Vec<_>>()))
 }
 
-fn row_model(list: &[PaletteData]) -> ModelRc<PaletteRow> {
-    let empty = slint::Color::from_rgb_u8(34, 39, 54);
-    let rows: Vec<PaletteRow> = list
-        .iter()
-        .map(|p| {
-            let c: Vec<Rgb> = p.rgb();
-            let g = |i: usize| c.get(i).map(|x| x.to_slint()).unwrap_or(empty);
-            PaletteRow {
-                name: p.name.clone().into(),
-                c0: g(0),
-                c1: g(1),
-                c2: g(2),
-                c3: g(3),
-                c4: g(4),
-            }
-        })
-        .collect();
-    ModelRc::new(VecModel::from(rows))
+fn swatch(c: Rgb) -> Swatch {
+    let (hue, sat, _) = c.to_hsv();
+    Swatch {
+        hex: c.to_hex().into(),
+        color: c.to_slint(),
+        hue,
+        sat,
+        ..Default::default()
+    }
 }
 
-fn sync_color(ui: &AppWindow, st: &State) {
-    let (h, s, v) = st.color.to_hsv();
-    ui.set_current_color(st.color.to_slint());
-    ui.set_hex_text(st.color.to_hex().into());
-    ui.set_hue(h.round() as i32);
-    ui.set_sat((s * 100.0).round() as i32);
-    ui.set_val((v * 100.0).round() as i32);
-    ui.set_red(st.color.r as i32);
-    ui.set_green(st.color.g as i32);
-    ui.set_blue(st.color.b as i32);
+fn rgb(s: &Swatch) -> Rgb {
+    Rgb::new(s.color.red(), s.color.green(), s.color.blue())
 }
 
-fn sync_palette(ui: &AppWindow, st: &State) {
-    ui.set_palette(swatch_model(&st.palette));
+fn row(name: &str, colors: Vec<Rgb>) -> PaletteRow {
+    PaletteRow {
+        name: name.into(),
+        colors: model(colors.into_iter().map(swatch)),
+    }
 }
 
-fn sync_saved(ui: &AppWindow, st: &State) {
-    ui.set_saved(row_model(&st.saved));
+fn rows(list: &[PaletteData]) -> ModelRc<PaletteRow> {
+    model(
+        list.iter()
+            .map(|p| row(&p.name, p.rgb().into_iter().take(MAX_COLORS).collect())),
+    )
+}
+
+fn set_hsv(ui: &AppWindow, h: f32, s: f32, v: f32) {
+    // Не переводим координаты обратно из 8-битного RGB при движении мыши.
+    ui.set_hue(h);
+    ui.set_sat(s);
+    ui.set_val(v);
+    let c = Rgb::from_hsv(h, s, v);
+    ui.set_current_color(c.to_slint());
+    ui.set_hex_text(c.to_hex().into());
+    set_status(ui, format!("Выбран цвет {}", ui.get_hex_text()));
+    ui.set_rgb_text(format!("{}, {}, {}", c.r, c.g, c.b).into());
+    let (_, sat, l) = c.to_hsl();
+    ui.set_hsl_text(format!("{:.1}°, {:.1}%, {:.1}%", h, sat * 100., l * 100.).into());
+    ui.set_harmonies(model(
+        HARMONIES
+            .iter()
+            .map(|&(name, kind)| row(name, color::harmony(c, kind))),
+    ));
+}
+
+fn select(ui: &AppWindow, c: Rgb) {
+    let (h, s, v) = c.to_hsv();
+    set_hsv(ui, h, s, v);
 }
 
 fn set_status(ui: &AppWindow, text: impl Into<slint::SharedString>) {
     ui.set_status(text.into());
 }
 
-fn copy_text(text: &str) {
-    let Ok(mut child) = std::process::Command::new("cmd")
-        .args(["/C", "clip"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
+fn copy_text(text: &str) -> anyhow::Result<()> {
+    let mut cmd = std::process::Command::new("clip.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
     }
-    let _ = child.wait();
+    let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
+    let result = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Нет потока ввода"))?
+        .write_all(text.as_bytes());
+    let status = child.wait()?;
+    result?;
+    anyhow::ensure!(status.success(), "код выхода {status}");
+    Ok(())
 }
 
-fn next_palette_name(saved: &[PaletteData]) -> String {
-    for n in 1.. {
-        let name = format!("Моя палитра {n}");
-        if !saved.iter().any(|p| p.name == name) {
-            return name;
+fn unique_name(base: &str, saved: &[PaletteData]) -> String {
+    let base = base.trim();
+    if !base.is_empty() && !saved.iter().any(|p| p.name == base) {
+        return base.to_owned();
+    }
+    let base = if base.is_empty() {
+        "Моя палитра"
+    } else {
+        base
+    };
+    let mut n = 1;
+    while saved.iter().any(|p| p.name == format!("{base} {n}")) {
+        n += 1;
+    }
+    format!("{base} {n}")
+}
+
+fn edit_library(
+    ui: &AppWindow,
+    change: impl FnOnce(&mut Vec<PaletteData>) -> anyhow::Result<String>,
+) {
+    let path = palette::palettes_path();
+    let result = palette::load_saved(&path).and_then(|mut items| {
+        let message = change(&mut items)?;
+        palette::save_all(&path, &items)?;
+        ui.set_saved(rows(&items));
+        Ok(message)
+    });
+    set_status(
+        ui,
+        result.unwrap_or_else(|e| format!("Не удалось изменить сохранённые палитры: {e}")),
+    );
+}
+
+fn append_colors(current: &mut Vec<Rgb>, additions: &[Rgb]) -> Result<(), &'static str> {
+    let mut new = Vec::new();
+    for &c in additions {
+        if !current.contains(&c) && !new.contains(&c) {
+            new.push(c);
         }
     }
-    unreachable!()
+    if new.is_empty() {
+        return Err("Эти цвета уже есть в палитре");
+    }
+    if current.len() + new.len() > MAX_COLORS {
+        return Err("В палитре помещается 8 цветов. Уберите лишние цвета.");
+    }
+    current.extend(new);
+    Ok(())
+}
+
+fn show_extracted(ui: &AppWindow, colors: Vec<extract::Dominant>) {
+    let count = colors.len();
+    ui.set_extracted(model(colors.into_iter().map(|c| Swatch {
+        fraction: c.share,
+        share: format!("{:.1} %", c.share * 100.).into(),
+        ..swatch(c.color)
+    })));
+    set_status(
+        ui,
+        format!("Цветов в изображении: {count}. Близкие оттенки объединены."),
+    );
+}
+
+fn open_image(ui: &AppWindow, path: PathBuf) {
+    if ui.get_loading() {
+        return;
+    }
+    ui.set_page(2);
+    ui.set_loading(true);
+    set_status(ui, "Читаем изображение…");
+    let k = ui.get_count() as usize;
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let decoded = (|| -> anyhow::Result<_> {
+            let img = image::ImageReader::open(&path)?
+                .with_guessed_format()?
+                .decode()?;
+            let samples = extract::sample(&img);
+            anyhow::ensure!(!samples.is_empty(), "Нет видимых пикселей");
+            let colors = extract::extract_colors(&samples, k);
+            let preview = if img.width() > 1100 || img.height() > 900 {
+                img.thumbnail(1100, 900).to_rgba8()
+            } else {
+                img.into_rgba8()
+            };
+            Ok((preview, samples, colors))
+        })();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_loading(false);
+            match decoded {
+                Ok((preview, samples, colors)) => {
+                    ui.set_photo_name(
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .as_ref()
+                            .into(),
+                    );
+                    ui.set_photo(rgba_to_slint(&preview));
+                    show_extracted(&ui, colors);
+                    let weak = ui.as_weak();
+                    ui.on_recalculate(move |count| {
+                        if let Some(ui) = weak.upgrade() {
+                            show_extracted(&ui, extract::extract_colors(&samples, count as usize));
+                        }
+                    });
+                }
+                Err(e) => set_status(&ui, format!("Не удалось открыть изображение: {e}")),
+            }
+        });
+    });
+}
+
+fn export_json(colors: &ModelRc<Swatch>) -> anyhow::Result<bool> {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("Палитра JSON", &["json"])
+        .set_file_name("palette.json")
+        .save_file()
+    else {
+        return Ok(false);
+    };
+    write_export(&path, colors)?;
+    Ok(true)
+}
+
+fn write_export(path: &std::path::Path, colors: &ModelRc<Swatch>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
+        "Выберите файл с расширением .json"
+    );
+    let palette = PaletteData::from_rgb(
+        "Из изображения",
+        &colors.iter().map(|s| rgb(&s)).collect::<Vec<_>>(),
+    );
+    let json = serde_json::to_vec_pretty(&palette)?;
+    // Экспорт не должен перезаписать библиотеку или другой существующий файл.
+    std::fs::File::create_new(path)?.write_all(&json)?;
+    Ok(())
 }
 
 fn start_check(
@@ -166,7 +301,9 @@ fn start_check(
                     ui.set_update_available(true);
                     ui.set_update_text(format!("Доступна версия {}", info.version).into());
                     if !quiet {
-                        ui.set_status(format!("Вышла версия {} — нажмите «Установить»", info.version).into());
+                        ui.set_status(
+                            format!("Вышла версия {} — нажмите «Установить»", info.version).into(),
+                        );
                     }
                     if let Ok(mut slot) = pending.lock() {
                         *slot = Some(info);
@@ -190,290 +327,296 @@ fn start_check(
     });
 }
 
-fn main() -> anyhow::Result<()> {
-    let ui = AppWindow::new()?;
-    let state = Rc::new(RefCell::new(State::new()));
-    let pending: Arc<Mutex<Option<update::ReleaseInfo>>> = Arc::new(Mutex::new(None));
-
+fn setup_editor(ui: &AppWindow) {
     ui.set_wheel(wheel_image());
-    ui.set_presets(row_model(&palette::presets()));
     ui.set_app_version(VERSION.into());
-    {
-        let st = state.borrow();
-        sync_color(&ui, &st);
-        sync_palette(&ui, &st);
-        sync_saved(&ui, &st);
+    let presets = rows(&palette::presets());
+    if let Some(first) = presets.row_data(0) {
+        if let Some(c) = first.colors.row_data(0) {
+            select(ui, rgb(&c));
+        }
+        ui.set_palette(first.colors.clone());
+        ui.set_preview(first);
     }
+    ui.set_presets(presets);
+    ui.set_moods(model(
+        generator::MOODS
+            .iter()
+            .map(|s| slint::SharedString::from(*s)),
+    ));
 
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_pick_wheel(move |x, y, size| {
-            let Some(ui) = w.upgrade() else { return };
-            let half = size / 2.0;
-            let dx = x - half;
-            let dy = y - half;
-            let radius = (half - 2.0).max(1.0);
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > radius + 4.0 {
-                return;
+    let w = ui.as_weak();
+    ui.on_generate(move |mood| {
+        let Some(ui) = w.upgrade() else { return };
+        let Some(title) = generator::MOODS.get(mood as usize) else {
+            return;
+        };
+        let number = ui.get_variant().saturating_add(1);
+        ui.set_variant(number);
+        let locked: Vec<_> = ui
+            .get_preview()
+            .colors
+            .iter()
+            .map(|c| c.locked.then(|| rgb(&c)))
+            .collect();
+        let colors = generator::generate(mood as usize, number as u64, &locked);
+        let preview = row(&format!("{title} №{number}"), colors);
+        for (i, c) in preview.colors.iter().enumerate() {
+            if locked.get(i).is_some_and(Option::is_some) {
+                preview.colors.set_row_data(i, Swatch { locked: true, ..c });
             }
-            let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
-            let sat = (dist / radius).clamp(0.0, 1.0);
-            let mut s = st.borrow_mut();
-            let (_, _, v) = s.color.to_hsv();
-            s.color = Rgb::from_hsv(hue, sat, v);
-            sync_color(&ui, &s);
-            set_status(&ui, format!("Выбран цвет {}", s.color.to_hex()));
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_set_hsv(move |h, sat, v| {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            s.color = Rgb::from_hsv(h as f32, sat as f32 / 100.0, v as f32 / 100.0);
-            sync_color(&ui, &s);
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_hex_edited(move |text| {
-            let Some(ui) = w.upgrade() else { return };
-            let Some(c) = Rgb::from_hex(&text) else {
-                set_status(&ui, "HEX должен быть вида #RRGGBB или #RGB");
-                return;
-            };
-            let mut s = st.borrow_mut();
-            s.color = c;
-            sync_color(&ui, &s);
-            set_status(&ui, format!("Выбран цвет {}", c.to_hex()));
-        });
-    }
-    {
-        let w = ui.as_weak();
-        let st = state.clone();
-        ui.on_copy_current(move || {
-            let Some(ui) = w.upgrade() else { return };
-            let hex = st.borrow().color.to_hex();
-            copy_text(&hex);
-            set_status(&ui, format!("Скопировано {hex}"));
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_add_color(move || {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            let c = s.color;
-            if s.palette.contains(&c) {
-                set_status(&ui, format!("Цвет {} уже есть в палитре", c.to_hex()));
-            } else if s.palette.len() >= palette::MAX_COLORS {
-                set_status(&ui, format!("В палитре уже {} цветов — уберите лишний", palette::MAX_COLORS));
+        }
+        ui.set_preview(preview);
+        set_status(
+            &ui,
+            "Вариант готов. Закрепите до двух цветов для следующего варианта.",
+        );
+    });
+
+    let w = ui.as_weak();
+    ui.on_toggle_lock(move |i| {
+        let Some(ui) = w.upgrade() else { return };
+        let colors = ui.get_preview().colors;
+        let Some(c) = colors.row_data(i as usize) else {
+            return;
+        };
+        if !c.locked && colors.iter().filter(|s| s.locked).count() >= 2 {
+            set_status(
+                &ui,
+                "Можно закрепить два цвета. Сначала открепите один из них.",
+            );
+            return;
+        }
+        // Превью не должно менять общую модель пресета или сохранённого набора.
+        let mut preview = ui.get_preview();
+        preview.colors = model(colors.iter().enumerate().map(|(index, mut s)| {
+            if index == i as usize {
+                s.locked = !s.locked;
+            }
+            s
+        }));
+        ui.set_preview(preview);
+        set_status(
+            &ui,
+            if c.locked {
+                "Цвет откреплён"
             } else {
-                s.palette.push(c);
-                sync_palette(&ui, &s);
-                set_status(&ui, format!("Добавлен {}", c.to_hex()));
-            }
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_remove_color(move |i| {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            let idx = i as usize;
-            if idx < s.palette.len() {
-                let c = s.palette.remove(idx);
-                sync_palette(&ui, &s);
-                set_status(&ui, format!("Убран {}", c.to_hex()));
-            }
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_pick_swatch(move |i| {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            if let Some(c) = s.palette.get(i as usize).copied() {
-                s.color = c;
-                sync_color(&ui, &s);
-                set_status(&ui, format!("Выбран цвет {}", c.to_hex()));
-            }
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_copy_swatch(move |i| {
-            let Some(ui) = w.upgrade() else { return };
-            if let Some(c) = st.borrow().palette.get(i as usize).copied() {
-                let hex = c.to_hex();
-                copy_text(&hex);
-                set_status(&ui, format!("Скопировано {hex}"));
-            }
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_copy_palette(move || {
-            let Some(ui) = w.upgrade() else { return };
-            let text: Vec<String> = st.borrow().palette.iter().map(|c| c.to_hex()).collect();
-            if text.is_empty() {
-                set_status(&ui, "Палитра пуста — нечего копировать");
-                return;
-            }
-            let joined = text.join(" ");
-            copy_text(&joined);
-            set_status(&ui, format!("Скопирована палитра: {joined}"));
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_clear_palette(move || {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            s.palette.clear();
-            sync_palette(&ui, &s);
-            set_status(&ui, "Палитра очищена");
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_harmony(move |kind| {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            let colors = color::harmony(s.color, kind.as_str());
-            let title = match kind.as_str() {
-                "complementary" => "Комплементарная",
-                "analogous" => "Аналоговая",
-                "triadic" => "Триада",
-                "split" => "Сплит-комплементарная",
-                "tetradic" => "Тетрада",
-                _ => "Гармония",
-            };
-            s.palette = colors;
-            sync_palette(&ui, &s);
-            set_status(&ui, format!("{title}: {} цветов", s.palette.len()));
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_save_palette(move || {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            if s.palette.is_empty() {
-                set_status(&ui, "Палитра пуста — добавьте цвета перед сохранением");
-                return;
-            }
-            let name = next_palette_name(&s.saved);
-            let data = PaletteData::from_rgb(&name, &s.palette);
-            s.saved.push(data);
-            match palette::save_all(&palette::palettes_path(), &s.saved) {
-                Ok(()) => {
-                    sync_saved(&ui, &s);
-                    set_status(&ui, format!("Палитра «{name}» сохранена"));
-                }
-                Err(e) => {
-                    s.saved.pop();
-                    set_status(&ui, format!("Не удалось сохранить: {e}"));
-                }
-            }
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_load_preset(move |i| {
-            let Some(ui) = w.upgrade() else { return };
-            let list = palette::presets();
-            let Some(p) = list.get(i as usize) else { return };
-            let mut s = st.borrow_mut();
-            s.palette = p.rgb();
-            sync_palette(&ui, &s);
-            set_status(&ui, format!("Загружена палитра «{}»", p.name));
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_load_saved(move |i| {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            let Some(p) = s.saved.get(i as usize).cloned() else { return };
-            s.palette = p.rgb();
-            sync_palette(&ui, &s);
-            set_status(&ui, format!("Загружена палитра «{}»", p.name));
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_delete_saved(move |i| {
-            let Some(ui) = w.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            let idx = i as usize;
-            if idx >= s.saved.len() {
-                return;
-            }
-            let removed = s.saved.remove(idx);
-            if let Err(e) = palette::save_all(&palette::palettes_path(), &s.saved) {
-                s.saved.insert(idx, removed);
-                set_status(&ui, format!("Не удалось удалить: {e}"));
-            } else {
-                sync_saved(&ui, &s);
-                set_status(&ui, "Сохранённая палитра удалена");
-            }
-        });
-    }
-    {
-        let st = state.clone();
-        let w = ui.as_weak();
-        ui.on_pick_image(move || {
-            let Some(ui) = w.upgrade() else { return };
-            let Some(path) = rfd::FileDialog::new()
-                .add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "bmp"])
-                .pick_file()
-            else {
-                return;
-            };
-            let decoded = match image::open(&path) {
-                Ok(img) => img,
-                Err(e) => {
-                    set_status(&ui, format!("Не удалось открыть изображение: {e}"));
+                "Цвет закреплён для генерации"
+            },
+        );
+    });
+
+    let w = ui.as_weak();
+    ui.on_set_hsv(move |h, s, v| {
+        if let Some(ui) = w.upgrade() {
+            set_hsv(&ui, h, s, v);
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_pick_wheel(move |dx, dy, radius, press| {
+        let Some(ui) = w.upgrade() else { return };
+        if press {
+            let nearest = ui
+                .get_palette()
+                .iter()
+                .map(|c| {
+                    let (sin, cos) = c.hue.to_radians().sin_cos();
+                    let d = (dx - cos * c.sat * radius).hypot(dy - sin * c.sat * radius);
+                    (c, d)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((c, d)) = nearest {
+                if d <= 12. {
+                    select(&ui, rgb(&c));
                     return;
                 }
-            };
-            let thumb = decoded.thumbnail(160, 160).to_rgba8();
-            let colors = palette::extract_colors(&thumb, 6);
-            if colors.is_empty() {
-                set_status(&ui, "В изображении нет видимых пикселей");
-                return;
             }
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "изображение".into());
-            let mut s = st.borrow_mut();
-            s.palette = colors;
-            s.photo = Some(path);
-            sync_palette(&ui, &s);
-            let count = s.palette.len();
-            ui.set_photo(rgba_to_slint(&thumb));
-            ui.set_has_photo(true);
-            ui.set_photo_name(name.clone().into());
-            set_status(&ui, format!("Извлечено {count} цветов из «{name}»"));
-        });
+        }
+        let h = dy.atan2(dx).to_degrees().rem_euclid(360.);
+        let sat = (dx.hypot(dy) / radius.max(1.)).min(1.);
+        set_hsv(&ui, h, sat, ui.get_val());
+    });
+
+    let w = ui.as_weak();
+    ui.on_edit_color(move |kind, text| {
+        let Some(ui) = w.upgrade() else { return };
+        let (color, error) = match kind.as_str() {
+            "RGB" => (
+                Rgb::parse_rgb(&text),
+                "RGB — три целых числа от 0 до 255 через запятую",
+            ),
+            "HSL" => (
+                Rgb::parse_hsl(&text),
+                "HSL — тон 0–360°, насыщенность и светлота 0–100 %",
+            ),
+            _ => (Rgb::from_hex(&text), "Введите HEX в виде #RRGGBB или #RGB"),
+        };
+        match color {
+            Some(c) => select(&ui, c),
+            None => set_status(&ui, error),
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_copy_text(move |text| {
+        let Some(ui) = w.upgrade() else { return };
+        if text.is_empty() {
+            set_status(&ui, "Нет цветов для копирования");
+            return;
+        }
+        match copy_text(&text) {
+            Ok(()) => set_status(&ui, format!("Скопировано: {text}")),
+            Err(e) => set_status(&ui, format!("Ошибка буфера обмена: {e}")),
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_copy_list(move |colors| {
+        if let Some(ui) = w.upgrade() {
+            let hex = colors
+                .iter()
+                .map(|s| s.hex.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            ui.invoke_copy_text(hex.into());
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_apply_list(move |colors| {
+        let Some(ui) = w.upgrade() else { return };
+        if let Some(first) = colors.row_data(0) {
+            ui.set_palette(colors);
+            select(&ui, rgb(&first));
+            ui.set_page(1);
+            set_status(
+                &ui,
+                "Палитра загружена. Нажмите на образец, чтобы выбрать цвет.",
+            );
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_add_colors(move |harmony| {
+        let Some(ui) = w.upgrade() else { return };
+        let mut current: Vec<_> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
+        let additions = if harmony {
+            ui.get_harmonies()
+                .row_data(ui.get_scheme() as usize)
+                .map(|p| p.colors.iter().map(|s| rgb(&s)).collect())
+                .unwrap_or_default()
+        } else {
+            vec![Rgb::from_hsv(ui.get_hue(), ui.get_sat(), ui.get_val())]
+        };
+        match append_colors(&mut current, &additions) {
+            Ok(()) => {
+                ui.set_palette(model(current.into_iter().map(swatch)));
+                set_status(&ui, "Палитра дополнена");
+            }
+            Err(e) => set_status(&ui, e),
+        }
+    });
+
+    let w = ui.as_weak();
+    ui.on_remove_color(move |index| {
+        let Some(ui) = w.upgrade() else { return };
+        let colors = ui.get_palette();
+        ui.set_palette(model(
+            colors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| (i != index as usize).then_some(c)),
+        ));
+        set_status(&ui, "Цвет удалён из палитры");
+    });
+}
+
+fn main() -> anyhow::Result<()> {
+    let ui = AppWindow::new()?;
+    let pending = Arc::new(Mutex::new(None));
+    setup_editor(&ui);
+    match palette::load_saved(&palette::palettes_path()) {
+        Ok(saved) => {
+            ui.set_saved(rows(&saved));
+            set_status(&ui, "Выберите набор или создайте свой вариант");
+        }
+        Err(e) => set_status(
+            &ui,
+            format!("Не удалось прочитать сохранённые палитры: {e}"),
+        ),
     }
+
+    let w = ui.as_weak();
+    ui.on_save_list(move |title, colors| {
+        let Some(ui) = w.upgrade() else { return };
+        if colors.row_count() == 0 {
+            set_status(&ui, "Добавьте цвета перед сохранением");
+            return;
+        }
+        edit_library(&ui, |items| {
+            let name = unique_name(&title, items);
+            items.insert(
+                0,
+                PaletteData::from_rgb(&name, &colors.iter().map(|s| rgb(&s)).collect::<Vec<_>>()),
+            );
+            Ok(format!("«{name}» в сохранённых наборах"))
+        });
+    });
+    let w = ui.as_weak();
+    ui.on_delete_saved(move |idx| {
+        let Some(ui) = w.upgrade() else { return };
+        let Some(old) = ui.get_saved().row_data(idx as usize) else {
+            return;
+        };
+        edit_library(&ui, |items| {
+            let expected = PaletteData::from_rgb(
+                &old.name,
+                &old.colors.iter().map(|s| rgb(&s)).collect::<Vec<_>>(),
+            );
+            anyhow::ensure!(
+                items.get(idx as usize) == Some(&expected),
+                "Библиотека изменилась. Откройте приложение заново."
+            );
+            items.remove(idx as usize);
+            Ok(format!("Палитра «{}» удалена", old.name))
+        });
+    });
+    let w = ui.as_weak();
+    ui.on_pick_image(move || {
+        let Some(ui) = w.upgrade() else { return };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "bmp"])
+            .pick_file()
+        {
+            open_image(&ui, path);
+        }
+    });
+    let w = ui.as_weak();
+    ui.window().on_winit_window_event(move |_, event| {
+        if let Some(ui) = w.upgrade() {
+            match event {
+                WindowEvent::DroppedFile(path) => {
+                    ui.set_dragging(false);
+                    open_image(&ui, path.clone());
+                }
+                WindowEvent::HoveredFile(_) => ui.set_dragging(true),
+                WindowEvent::HoveredFileCancelled => ui.set_dragging(false),
+                _ => {}
+            }
+        }
+        EventResult::Propagate
+    });
+    let w = ui.as_weak();
+    ui.on_export_image(move || {
+        let Some(ui) = w.upgrade() else { return };
+        if ui.get_extracted().row_count() == 0 {
+            return;
+        }
+        match export_json(&ui.get_extracted()) {
+            Ok(true) => set_status(&ui, "Палитра экспортирована в JSON"),
+            Ok(false) => {}
+            Err(e) => set_status(
+                &ui,
+                format!("Не удалось создать файл. Выберите новое имя. {e}"),
+            ),
+        }
+    });
     {
         let w = ui.as_weak();
         let p = pending.clone();
@@ -499,7 +642,10 @@ fn main() -> anyhow::Result<()> {
                     match res {
                         Ok(()) => {
                             ui.set_update_text("Перезапуск…".into());
-                            ui.set_status("Обновление скачано. Приложение закроется и запустится заново.".into());
+                            ui.set_status(
+                                "Обновление скачано. Приложение закроется и запустится заново."
+                                    .into(),
+                            );
                             let _ = slint::quit_event_loop();
                         }
                         Err(e) => {
@@ -513,17 +659,95 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Тихая проверка обновлений через несколько секунд после старта.
-    {
-        let weak = ui.as_weak();
-        let p = pending.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
-            start_check(weak, p, true);
-        });
-    }
-
+    // Таймер работает в потоке интерфейса, где разрешён доступ к Weak<AppWindow>.
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(Duration::from_secs(3), move || {
+        if weak
+            .upgrade()
+            .is_some_and(|ui| !ui.get_update_busy() && ui.get_update_text().is_empty())
+        {
+            start_check(weak, pending, true);
+        }
+    });
     ui.run()?;
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_keeps_locked_colors_and_precise_wheel_coordinates() {
+        use slint::platform::{
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+            Platform, WindowAdapter,
+        };
+        struct Memory;
+        impl Platform for Memory {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+        slint::platform::set_platform(Box::new(Memory)).unwrap();
+        let ui = AppWindow::new().unwrap();
+        setup_editor(&ui);
+        let preset = ui.get_preview();
+        for i in 0..3 {
+            ui.invoke_toggle_lock(i);
+        }
+        ui.invoke_generate(1);
+        let preview = ui.get_preview();
+        assert_eq!(preview.colors.iter().filter(|c| c.locked).count(), 2);
+        assert_eq!(
+            preview.colors.row_data(0).unwrap().hex,
+            preset.colors.row_data(0).unwrap().hex
+        );
+        assert!(preset.colors.iter().all(|c| !c.locked));
+        ui.invoke_apply_list(preview.colors);
+        assert_eq!(ui.get_page(), 1);
+        ui.invoke_set_hsv(45., 0.4, 0.);
+        ui.invoke_pick_wheel(0., -50.5, 100., false);
+        assert_eq!(ui.get_hex_text(), "#000000");
+        assert!(ui.get_status().contains("#000000"));
+        assert_eq!((ui.get_hue(), ui.get_sat()), (270., 0.505));
+        ui.invoke_edit_color("HSL".into(), "120 100 50".into());
+        ui.invoke_edit_color("HEX".into(), "bad!".into());
+        assert_eq!(ui.get_hex_text(), "#00FF00");
+        assert!(ui.get_status().contains("HEX"));
+    }
+
+    #[test]
+    fn export_has_hex_and_does_not_overwrite_files() {
+        let path = std::env::temp_dir().join(format!("arronax-export-{}.json", std::process::id()));
+        let colors = model([Rgb::new(1, 2, 3)].into_iter().map(swatch));
+        write_export(&path, &colors).unwrap();
+        assert!(write_export(&path, &ModelRc::default()).is_err());
+        let data: PaletteData = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(data.colors, ["#010203"]);
+    }
+
+    #[test]
+    fn adding_harmony_is_atomic_at_limit() {
+        let mut colors: Vec<_> = (0..7).map(|i| Rgb::new(i, 0, 0)).collect();
+        let old = colors.clone();
+        let extra = [Rgb::new(20, 0, 0), Rgb::new(21, 0, 0)];
+        assert!(append_colors(&mut colors, &extra).is_err());
+        assert_eq!(colors, old);
+        append_colors(&mut colors, &[extra[0], extra[0], old[0]]).unwrap();
+        assert_eq!(colors.len(), 8);
+    }
+
+    #[test]
+    fn saves_do_not_reuse_names() {
+        let saved = [
+            PaletteData::from_rgb("Закат", &[]),
+            PaletteData::from_rgb("Моя палитра 1", &[]),
+        ];
+        assert_eq!(unique_name("Закат", &saved), "Закат 1");
+        assert_eq!(unique_name("", &saved), "Моя палитра 2");
+    }
+}

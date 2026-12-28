@@ -1,16 +1,25 @@
-# PROJECT — Arronax Colour
+# Arronax Colour
 
-- **Назначение и основные пользователи:** десктопный аналог Adobe Color для владельца и всех, кому нужен быстрый подбор цветовых палитр: цветовой круг, гармонии, готовые наборы, извлечение цветов из изображений, сохранение и копирование палитр.
-- **Первичные исходники и текущая версия:** `Z:\Arronax\projects\standalone\ArronaxColour` (NAS), версия `0.1.0`. Публичный репозиторий: https://github.com/Ubronies/arronax-colour.
-- **Запуск:** `cargo run --release` из корня; либо готовый `arronax-colour.exe` из GitHub Release / `publish/ArronaxColour-0.1.0/`. Сохранённые палитры — `%APPDATA%\ArronaxColour\palettes.json`.
-- **Проверка:** `cargo test` — 10 модульных тестов (цвета, гармонии, пресеты, k-means, сохранение, парсинг релиза и версий). Релизная сборка — `cargo build --release`. GUI: запустить приложение и проверить окно через `cua-driver` (MCP `apps`/`computer`): клик по кругу, ввод HEX, добавление цвета, гармонии, сохранение палитры, выбор изображения, копирование HEX в буфер. Один GUI-исполнитель на рабочий стол.
-- **Карта:**
-  - `src/color.rs` — `Rgb`, HEX↔RGB, RGB↔HSV, гармонии; тесты.
-  - `src/palette.rs` — 16 пресетов, k-means (до 6 цветов), чтение/атомарная запись `palettes.json`; тесты.
-  - `src/update.rs` — GitHub Releases: проверка `releases/latest`, semver-сравнение, скачивание `arronax-colour.exe`, скрытый скрипт замены; тесты разбора.
-  - `src/main.rs` — состояние, обработчики Slint, генерация изображения круга, буфер обмена через `cmd /c clip`.
-  - `ui/main.slint` — тёмный интерфейс: круг, ползунки, HEX, текущая палитра, гармонии, блок изображения, пресеты, сохранённые.
-  - `docs/screenshot.png` — живой снимок окна для README.
-  - `t3.json` — действия T3: owner-standard, тесты, team-toggle/status.
-- **Что не трогать:** чужие проекты и их незакоммиченные правки; `settings.json` T3, провайдеров и MCP; секреты в git. `publish/` исключён из git, артефакты релиза прикладываются к GitHub Release.
-- **Где подробности:** [README.md](README.md), [НАЧНИ-ЗДЕСЬ.md](НАЧНИ-ЗДЕСЬ.md), `notes/`.
+Arronax Colour 0.2.0 — приложение для Windows на Rust и Slint. В нём можно выбрать или сгенерировать набор, собрать палитру на круге и извлечь цвета из изображения. Инструкция и снимки всех трёх режимов есть в [README](README.md).
+
+## Исходники и данные
+
+Корень проекта на NAS — `Z:\Arronax\projects\standalone\ArronaxColour`. [Репозиторий](https://github.com/Ubronies/arronax-colour) публичный. Основная ветка — `main`.
+
+| Файл | Назначение |
+| --- | --- |
+| [ui/main.slint](ui/main.slint) | Навигация, галерея, редактор, просмотр изображения и строка статуса |
+| [src/main.rs](src/main.rs) | Обработчики, модель палитр, отрисовка круга, буфер обмена, диалоги, приём файла через winit и экспорт |
+| [src/color.rs](src/color.rs) | HEX, RGB, HSV, HSL, переход в OKLab и пять гармоний |
+| [src/generator.rs](src/generator.rs) | Пять тем, выбор тонов и светлоты, закрепление цветов |
+| [src/extract.rs](src/extract.rs) | Выборка пикселей, k-means++, объединение близких оттенков и расчёт долей |
+| [src/palette.rs](src/palette.rs) | 16 пресетов, чтение и атомарная запись библиотеки |
+| [src/update.rs](src/update.rs) | Проверка GitHub Releases, сравнение версий, загрузка и замена EXE |
+
+Библиотека находится в `%APPDATA%\ArronaxColour\palettes.json`. Для проверки записи и удаления задавайте отдельный `APPDATA` только для тестового процесса. В приложении нет токена GitHub.
+
+## Сборка и проверка
+
+Запуск из исходников — `cargo run --release`. Выполните `cargo test`, `cargo clippy --all-targets --locked -- -D warnings` и `cargo build --release`. Версию берём из [Cargo.toml](Cargo.toml). Для проверки окна используйте локальный EXE и одного исполнителя с `cua-driver`. Сценарии и результаты приведены в [НАЧНИ-ЗДЕСЬ.md](НАЧНИ-ЗДЕСЬ.md).
+
+Пакеты для Windows лежат в `publish/` вне Git. Обновление ищет в последнем стабильном релизе файл с точным именем `arronax-colour.exe`. Публикация требует поручения владельца. Не меняйте чужие проекты, настройки T3, провайдеров и MCP.
