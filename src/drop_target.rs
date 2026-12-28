@@ -2,7 +2,7 @@
 //! и перетаскивание из браузеров (HTML Format / URL / text/uri-list).
 #![cfg(windows)]
 
-use crate::dropdata::{dib_to_bmp, resolve_drop};
+use crate::dropdata::{dib_to_bmp, resolve_clipboard, resolve_drop, DropContent};
 use std::ffi::c_void;
 use std::sync::mpsc::Sender;
 use windows::core::{implement, Ref, Result as WinResult};
@@ -93,6 +93,15 @@ fn clipboard_format(name: &str) -> u32 {
 }
 
 fn format_name(cf: u32) -> String {
+    match cf {
+        1 => return "CF_TEXT".into(),
+        2 => return "CF_BITMAP".into(),
+        8 => return "CF_DIB".into(),
+        13 => return "CF_UNICODETEXT".into(),
+        15 => return "CF_HDROP".into(),
+        17 => return "CF_DIBV5".into(),
+        _ => {}
+    }
     let mut buf = [0u16; 256];
     let len = unsafe { GetClipboardFormatNameW(cf, &mut buf) };
     if len > 0 {
@@ -194,7 +203,16 @@ fn utf16_string(bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn parse_data_object(data: &IDataObject) -> crate::dropdata::DropContent {
+pub(crate) struct ClipboardPayload {
+    pub files: Vec<String>,
+    pub bytes: Option<Vec<u8>>,
+    pub html: Option<String>,
+    pub url: Option<String>,
+    pub text: Option<String>,
+    pub formats: Vec<String>,
+}
+
+pub(crate) fn collect_payload(data: &IDataObject) -> ClipboardPayload {
     let formats = enumerate_formats(data);
     let files = get_files(data).unwrap_or_default();
     let mut image_bytes = None;
@@ -204,9 +222,13 @@ fn parse_data_object(data: &IDataObject) -> crate::dropdata::DropContent {
         }
     }
     if image_bytes.is_none() {
-        if let Some(dib) = get_bytes(data, 8) {
-            if let Some(bmp) = dib_to_bmp(&dib) {
-                image_bytes = Some(bmp);
+        for cf in [8u32, 17u32] {
+            // CF_DIB, затем CF_DIBV5
+            if let Some(dib) = get_bytes(data, cf) {
+                if let Some(bmp) = dib_to_bmp(&dib) {
+                    image_bytes = Some(bmp);
+                    break;
+                }
             }
         }
     }
@@ -221,14 +243,47 @@ fn parse_data_object(data: &IDataObject) -> crate::dropdata::DropContent {
             get_bytes(data, clipboard_format("text/plain"))
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
         });
-    resolve_drop(
+    ClipboardPayload {
         files,
-        image_bytes,
-        html.as_deref(),
-        url.as_deref(),
-        text.as_deref(),
-        &formats,
+        bytes: image_bytes,
+        html,
+        url,
+        text,
+        formats,
+    }
+}
+
+fn parse_data_object(data: &IDataObject) -> DropContent {
+    let p = collect_payload(data);
+    resolve_drop(
+        p.files,
+        p.bytes,
+        p.html.as_deref(),
+        p.url.as_deref(),
+        p.text.as_deref(),
+        &p.formats,
     )
+}
+
+/// Читает буфер обмена Windows через OLE IDataObject и разбирает все поддерживаемые форматы:
+/// CF_HDROP (файлы-картинки), PNG, CF_DIB/CF_DIBV5, HTML Format, URL, text/uri-list.
+/// Возвращает None только если сам буфер недоступен (тогда main пробует arboard).
+pub(crate) fn read_clipboard() -> Option<DropContent> {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Ole::OleGetClipboard;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let data = OleGetClipboard().ok()?;
+        let p = collect_payload(&data);
+        Some(resolve_clipboard(
+            p.files,
+            p.bytes,
+            p.html.as_deref(),
+            p.url.as_deref(),
+            p.text.as_deref(),
+            &p.formats,
+        ))
+    }
 }
 
 #[allow(dead_code)]

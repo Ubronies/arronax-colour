@@ -355,9 +355,105 @@ fn open_image(ui: &AppWindow, path: PathBuf) {
     );
 }
 
+#[cfg(windows)]
+enum PasteAttempt {
+    Started,
+    NoImage(String),
+    Unavailable,
+}
+
+#[cfg(windows)]
+fn paste_from_windows_clipboard(ui: &AppWindow) -> PasteAttempt {
+    use dropdata::DropContent;
+    let Some(content) = drop_target::read_clipboard() else {
+        return PasteAttempt::Unavailable;
+    };
+    match content {
+        DropContent::Files(files) => {
+            if let Some(first) = files.first() {
+                open_image(ui, PathBuf::from(first));
+                PasteAttempt::Started
+            } else {
+                PasteAttempt::NoImage("CF_HDROP без файлов".into())
+            }
+        }
+        DropContent::Bytes(bytes) => {
+            start_image_analysis(
+                ui,
+                "Из буфера обмена".into(),
+                move || {
+                    image::load_from_memory(&bytes).context("Не удалось распознать изображение")
+                },
+                "Не удалось открыть изображение из буфера: ",
+            );
+            PasteAttempt::Started
+        }
+        DropContent::Url(url) => {
+            if url.to_ascii_lowercase().starts_with("file://") {
+                if let Some(path) = dropdata::file_url_to_path(&url) {
+                    open_image(ui, PathBuf::from(path));
+                    PasteAttempt::Started
+                } else {
+                    PasteAttempt::NoImage("не удалось разобрать путь file://".into())
+                }
+            } else {
+                start_image_analysis(
+                    ui,
+                    "Из буфера обмена".into(),
+                    move || {
+                        let data = fetch_image_bytes(&url)?;
+                        image::load_from_memory(&data).context("По ссылке не найдено изображение")
+                    },
+                    "Не удалось открыть изображение из буфера: ",
+                );
+                PasteAttempt::Started
+            }
+        }
+        DropContent::Unsupported(detail) => PasteAttempt::NoImage(detail),
+    }
+}
+
+fn log_clipboard_failure(detail: &str) {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(dir).join("ArronaxColour");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("clipboard.log"), detail);
+    }
+}
+
 fn paste_image(ui: &AppWindow) {
     if ui.get_loading() {
         return;
+    }
+    #[cfg(windows)]
+    match paste_from_windows_clipboard(ui) {
+        PasteAttempt::Started => return,
+        PasteAttempt::Unavailable => {}
+        PasteAttempt::NoImage(detail) => {
+            // Запасной путь для CF_BITMAP/экзотических форматов, которые умеет arboard.
+            if let Ok(img) = clipboard_image() {
+                start_image_analysis(
+                    ui,
+                    "Из буфера обмена".into(),
+                    move || Ok(image::DynamicImage::ImageRgba8(img)),
+                    "Не удалось открыть изображение из буфера: ",
+                );
+                return;
+            }
+            log_clipboard_failure(&detail);
+            let reason = if detail == "буфер пуст" {
+                "буфер пуст".to_string()
+            } else {
+                format!("найдено: {detail}")
+            };
+            set_status(
+                ui,
+                format!(
+                    "В буфере обмена нет изображения или файла-картинки ({reason}). Скопируйте картинку или файл-картинку и нажмите Ctrl+V."
+                ),
+            );
+            return;
+        }
     }
     match clipboard_image() {
         Ok(img) => start_image_analysis(
@@ -366,10 +462,13 @@ fn paste_image(ui: &AppWindow) {
             move || Ok(image::DynamicImage::ImageRgba8(img)),
             "Не удалось открыть изображение из буфера: ",
         ),
-        Err(e) => set_status(
-            ui,
-            format!("Не удалось вставить: {e}. Скопируйте картинку и нажмите Ctrl+V."),
-        ),
+        Err(e) => {
+            log_clipboard_failure(&e.to_string());
+            set_status(
+                ui,
+                format!("Не удалось вставить: {e}. Скопируйте картинку и нажмите Ctrl+V."),
+            );
+        }
     }
 }
 

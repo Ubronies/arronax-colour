@@ -8,32 +8,24 @@ pub enum DropContent {
     Unsupported(String),
 }
 
-/// Выбирает, что загрузить из упавших данных. Приоритет: файлы, готовые байты картинки, URL.
-pub fn resolve_drop(
-    files: Vec<String>,
-    bytes: Option<Vec<u8>>,
-    html: Option<&str>,
-    url: Option<&str>,
-    text: Option<&str>,
-    formats: &[String],
-) -> DropContent {
-    if !files.is_empty() {
-        return DropContent::Files(files);
-    }
-    if let Some(bytes) = bytes {
-        if bytes.starts_with(b"\x89PNG")
-            || bytes.starts_with(b"BM")
-            || bytes.starts_with(b"\xFF\xD8")
-        {
-            return DropContent::Bytes(bytes);
-        }
-    }
+pub fn is_image_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn has_image_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG") || bytes.starts_with(b"BM") || bytes.starts_with(b"\xFF\xD8")
+}
+
+fn url_candidate(html: Option<&str>, url: Option<&str>, text: Option<&str>) -> Option<String> {
     let base = html.and_then(html_base_url);
     let mut candidates: Vec<String> = Vec::new();
     if let Some(html) = html {
         if let Some(src) = extract_img_src(html) {
             if src.starts_with("data:") {
-                return DropContent::Url(src);
+                return Some(src);
             }
             if let Some(resolved) = resolve_url(base.as_deref(), &src) {
                 candidates.push(resolved);
@@ -50,16 +42,82 @@ pub fn resolve_drop(
             }
         }
     }
-    if let Some(first) = candidates.into_iter().find(|u| {
+    candidates.into_iter().find(|u| {
         let l = u.to_ascii_lowercase();
         l.starts_with("http://")
             || l.starts_with("https://")
             || l.starts_with("file://")
             || l.starts_with("data:image/")
-    }) {
-        return DropContent::Url(first);
+    })
+}
+
+/// Выбирает, что загрузить из упавших данных. Приоритет: файлы, готовые байты картинки, URL.
+pub fn resolve_drop(
+    files: Vec<String>,
+    bytes: Option<Vec<u8>>,
+    html: Option<&str>,
+    url: Option<&str>,
+    text: Option<&str>,
+    formats: &[String],
+) -> DropContent {
+    if !files.is_empty() {
+        return DropContent::Files(files);
+    }
+    if let Some(bytes) = bytes {
+        if has_image_signature(&bytes) {
+            return DropContent::Bytes(bytes);
+        }
+    }
+    if let Some(found) = url_candidate(html, url, text) {
+        return DropContent::Url(found);
     }
     DropContent::Unsupported(formats.join(", "))
+}
+
+/// Выбирает картинку из буфера обмена: файлы-картинки (CF_HDROP), PNG/DIB-байты,
+/// затем HTML Format/URL/text data-URI. Не-картинки среди файлов пропускаются,
+/// если в буфере есть изображение в другом формате.
+pub fn resolve_clipboard(
+    files: Vec<String>,
+    bytes: Option<Vec<u8>>,
+    html: Option<&str>,
+    url: Option<&str>,
+    text: Option<&str>,
+    formats: &[String],
+) -> DropContent {
+    let image_files: Vec<String> = files.iter().filter(|p| is_image_file(p)).cloned().collect();
+    if !image_files.is_empty() {
+        return DropContent::Files(image_files);
+    }
+    if let Some(bytes) = bytes {
+        if has_image_signature(&bytes) {
+            return DropContent::Bytes(bytes);
+        }
+    }
+    if let Some(found) = url_candidate(html, url, text) {
+        return DropContent::Url(found);
+    }
+    if formats.is_empty() && files.is_empty() {
+        return DropContent::Unsupported("буфер пуст".to_string());
+    }
+    let mut details: Vec<String> = formats.to_vec();
+    if !files.is_empty() {
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.clone())
+            })
+            .collect();
+        details.push(format!("файлы не-картинки: {}", names.join(", ")));
+    }
+    DropContent::Unsupported(if details.is_empty() {
+        "неизвестный формат".to_string()
+    } else {
+        details.join("; ")
+    })
 }
 
 fn html_base_url(html: &str) -> Option<String> {
@@ -354,6 +412,79 @@ mod tests {
         assert_eq!(
             resolve_drop(vec![], None, None, None, None, &["Custom Format".into()]),
             DropContent::Unsupported("Custom Format".into())
+        );
+    }
+
+    #[test]
+    fn clipboard_prefers_image_files_and_skips_non_images() {
+        let files = vec!["C:\\Temp\\note.txt".into(), "C:\\Temp\\photo.PNG".into()];
+        let content =
+            resolve_clipboard(files.clone(), None, None, None, None, &["CF_HDROP".into()]);
+        assert_eq!(
+            content,
+            DropContent::Files(vec!["C:\\Temp\\photo.PNG".into()])
+        );
+        // В буфере и не-картинка (CF_HDROP), и PNG-байты — берём картинку.
+        let png = b"\x89PNG\r\n\x1a\nrest".to_vec();
+        assert_eq!(
+            resolve_clipboard(
+                vec!["C:\\Temp\\note.txt".into()],
+                Some(png.clone()),
+                None,
+                None,
+                None,
+                &["CF_HDROP".into(), "PNG".into()]
+            ),
+            DropContent::Bytes(png)
+        );
+        // Только не-картинки: понятный статус с форматами и именами файлов.
+        let only = resolve_clipboard(
+            vec!["C:\\Temp\\note.txt".into()],
+            None,
+            None,
+            None,
+            Some("обычный текст"),
+            &["CF_HDROP".into(), "CF_UNICODETEXT".into()],
+        );
+        match only {
+            DropContent::Unsupported(detail) => {
+                assert!(detail.contains("CF_HDROP"));
+                assert!(detail.contains("файлы не-картинки: note.txt"));
+            }
+            other => panic!("ожидался Unsupported, получено {other:?}"),
+        }
+        assert_eq!(
+            resolve_clipboard(vec![], None, None, None, None, &[]),
+            DropContent::Unsupported("буфер пуст".into())
+        );
+    }
+
+    #[test]
+    fn clipboard_browser_html_and_urls() {
+        let html =
+            "Version:0.9\r\nSourceURL:https://site.example/page\r\n<img src=\"/img/pic.webp\">";
+        assert_eq!(
+            resolve_clipboard(
+                vec![],
+                None,
+                Some(html),
+                Some("https://site.example/page"),
+                None,
+                &["HTML Format".into(), "UniformResourceLocatorW".into()]
+            ),
+            DropContent::Url("https://site.example/img/pic.webp".into())
+        );
+        let uri = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(
+            resolve_clipboard(
+                vec![],
+                None,
+                None,
+                None,
+                Some(uri),
+                &["text/uri-list".into()]
+            ),
+            DropContent::Url(uri.into())
         );
     }
 
