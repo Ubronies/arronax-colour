@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod color;
+mod drop_target;
+mod dropdata;
 mod extract;
 mod generator;
 mod palette;
@@ -19,7 +21,7 @@ use slint::winit_030::{
     EventResult, WinitWindowAccessor,
 };
 use slint::{Image, Model, ModelRc, SharedPixelBuffer, VecModel};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -357,7 +359,6 @@ fn paste_image(ui: &AppWindow) {
     if ui.get_loading() {
         return;
     }
-    ui.set_page(2);
     match clipboard_image() {
         Ok(img) => start_image_analysis(
             ui,
@@ -369,6 +370,124 @@ fn paste_image(ui: &AppWindow) {
             ui,
             format!("Не удалось вставить: {e}. Скопируйте картинку и нажмите Ctrl+V."),
         ),
+    }
+}
+
+fn is_image_path(path: &str) -> bool {
+    matches!(
+        std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+    )
+}
+
+fn fetch_image_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+    if let Some(bytes) = dropdata::decode_data_uri(url) {
+        return Ok(bytes);
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        let path = dropdata::file_url_to_path(url).context("Неверный путь file://")?;
+        return std::fs::read(path).context("Не удалось прочитать файл");
+    }
+    anyhow::ensure!(
+        lower.starts_with("http://") || lower.starts_with("https://"),
+        "Поддерживаются только ссылки http(s) и file"
+    );
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(false)
+        .max_redirects(5)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Arronax-Colour")
+        .build()
+        .into();
+    let r = agent
+        .get(url)
+        .call()
+        .map_err(|_| anyhow::anyhow!("нет связи с сайтом изображения"))?;
+    let status = r.status().as_u16();
+    anyhow::ensure!(status == 200, "сайт вернул ошибку {status}");
+    let mut data = Vec::new();
+    r.into_body()
+        .into_reader()
+        .take(64 * 1024 * 1024 + 1)
+        .read_to_end(&mut data)
+        .context("загрузка прервалась")?;
+    anyhow::ensure!(
+        !data.is_empty() && data.len() <= 64 * 1024 * 1024,
+        "недопустимый размер изображения"
+    );
+    Ok(data)
+}
+
+fn handle_drop(ui: &AppWindow, content: dropdata::DropContent) {
+    use dropdata::DropContent;
+    ui.set_dragging(false);
+    match content {
+        DropContent::Files(files) => {
+            let Some(first) = files.first() else { return };
+            let chosen = files
+                .iter()
+                .find(|p| is_image_path(p))
+                .unwrap_or(first)
+                .clone();
+            if !is_image_path(&chosen) {
+                let name = std::path::Path::new(&chosen)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(chosen);
+                set_status(
+                    ui,
+                    format!(
+                        "Файл «{name}» не является изображением (нужен PNG, JPEG, WebP или BMP)"
+                    ),
+                );
+                return;
+            }
+            open_image(ui, PathBuf::from(chosen));
+        }
+        DropContent::Bytes(bytes) => start_image_analysis(
+            ui,
+            "Перетащенное изображение".into(),
+            move || image::load_from_memory(&bytes).context("Не удалось распознать изображение"),
+            "Не удалось открыть изображение: ",
+        ),
+        DropContent::Url(url) => {
+            if url.to_ascii_lowercase().starts_with("file://") {
+                match dropdata::file_url_to_path(&url) {
+                    Some(path) => open_image(ui, PathBuf::from(path)),
+                    None => set_status(ui, "Не удалось разобрать путь к файлу из ссылки"),
+                }
+            } else {
+                start_image_analysis(
+                    ui,
+                    "Из браузера".into(),
+                    move || {
+                        let data = fetch_image_bytes(&url)?;
+                        image::load_from_memory(&data).context("По ссылке не найдено изображение")
+                    },
+                    "Не удалось загрузить изображение: ",
+                );
+            }
+        }
+        DropContent::Unsupported(formats) => {
+            let detail = if formats.trim().is_empty() {
+                "неизвестный формат".to_string()
+            } else {
+                formats
+            };
+            set_status(
+                ui,
+                format!(
+                    "Не удалось принять перетаскивание ({detail}). Перетащите картинку или файл, либо нажмите Ctrl+V."
+                ),
+            );
+        }
     }
 }
 
@@ -971,7 +1090,6 @@ fn main() -> anyhow::Result<()> {
                         && event.state == ElementState::Pressed
                         && !event.repeat
                         && event.physical_key == PhysicalKey::Code(KeyCode::KeyV)
-                        && ui.get_page() == 2
                     {
                         paste_image(&ui);
                     }
@@ -1065,6 +1183,52 @@ fn main() -> anyhow::Result<()> {
             });
         });
     }
+
+    // Свой OLE drop-target: файлы, PNG/CF_DIB, HTML/URL браузера.
+    #[cfg(windows)]
+    let _drop_timer = {
+        let (drop_tx, drop_rx) = std::sync::mpsc::channel::<drop_target::DropEvent>();
+        let weak_drop = ui.as_weak();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(70),
+            move || {
+                if let Some(ui) = weak_drop.upgrade() {
+                    while let Ok(event) = drop_rx.try_recv() {
+                        match event {
+                            drop_target::DropEvent::Hover(on) => ui.set_dragging(on),
+                            drop_target::DropEvent::Drop(content) => handle_drop(&ui, content),
+                        }
+                    }
+                }
+            },
+        );
+        let weak_reg = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(200), move || {
+            if let Some(ui) = weak_reg.upgrade() {
+                let tx = drop_tx.clone();
+                ui.window().with_winit_window(move |window| {
+                    use slint::winit_030::winit::raw_window_handle::{
+                        HasWindowHandle, RawWindowHandle,
+                    };
+                    let raw = match window.window_handle().map(|h| h.as_raw()) {
+                        Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+                        _ => {
+                            log_migration_error("Не удалось получить HWND для drag-and-drop");
+                            return;
+                        }
+                    };
+                    if let Err(e) = drop_target::register(raw, tx) {
+                        log_migration_error(&format!(
+                            "Не удалось зарегистрировать drag-and-drop: {e}"
+                        ));
+                    }
+                });
+            }
+        });
+        timer
+    };
 
     // Большая иконка панели задач и Alt-Tab: winit ставит её отдельно от иконки окна.
     let weak_icon = ui.as_weak();
