@@ -2,7 +2,7 @@
 
 Приложение для Windows, в котором можно собрать палитру до восьми цветов, подобрать гармонию на цветовом круге или взять оттенки с фотографии. Обработка изображений происходит на компьютере.
 
-[Скачать установщик](https://github.com/Ubronies/arronax-colour/releases/latest) · [Портативный EXE](https://github.com/Ubronies/arronax-colour/releases/latest/download/arronax-colour.exe) · [Все версии](https://github.com/Ubronies/arronax-colour/releases)
+[Скачать установщик](https://github.com/Ubronies/arronax-colour/releases/latest) · [Портативный EXE](https://github.com/Ubronies/arronax-colour/releases/latest/download/arronax-colour.exe) · [Все версии](https://github.com/Ubronies/arronax-colour/releases) · [Политика конфиденциальности](https://ubronies.github.io/arronax-colour/privacy.html)
 
 ## Установка
 
