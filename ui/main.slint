@@ -263,6 +263,7 @@ export component AppWindow inherits Window {
     callback add-colors(bool);
     callback remove-color(int);
     callback pick-image();
+    callback paste-image();
     callback recalculate(int);
     callback export-image();
     callback check-update();
@@ -469,11 +470,23 @@ export component AppWindow inherits Window {
                             width: min(min(parent.width, parent.height) - 24px, 520px);
                             height: self.width;
                             property <length> radius: self.width/2;
+                            // Тонкое внешнее кольцо вокруг диска.
+                            Rectangle {
+                                x: -8px; y: -8px;
+                                width: disk.width + 16px; height: disk.height + 16px;
+                                border-radius: (disk.width + 16px) / 2;
+                                background: transparent;
+                                border-width: 1px; border-color: rgba(255, 255, 255, 0.10);
+                            }
                             Image { source: root.wheel; width: 100%; height: 100%; }
                             Rectangle {
                                 border-radius: disk.radius;
                                 background: #000;
                                 opacity: 1 - root.val;
+                            }
+                            Rectangle {
+                                border-radius: disk.radius;
+                                border-width: 1px; border-color: rgba(255, 255, 255, 0.20);
                             }
                             // Связи комплекта: лучи от центра и многоугольник между цветами гармонии.
                             Path {
@@ -481,43 +494,61 @@ export component AppWindow inherits Window {
                                 viewbox-width: 360; viewbox-height: 360;
                                 commands: root.scheme-spoke-path;
                                 fill: transparent;
-                                stroke: rgba(255, 255, 255, 0.78);
-                                stroke-width: 1.4px;
+                                stroke: rgba(255, 255, 255, 0.55);
+                                stroke-width: 1.2px;
                             }
                             Path {
                                 width: 100%; height: 100%;
                                 viewbox-width: 360; viewbox-height: 360;
                                 commands: root.scheme-link-path;
-                                fill: rgba(255, 255, 255, 0.10);
-                                stroke: rgba(255, 255, 255, 0.92);
-                                stroke-width: 1.6px;
+                                fill: rgba(255, 255, 255, 0.12);
+                                stroke: rgba(255, 255, 255, 0.95);
+                                stroke-width: 1.8px;
+                            }
+                            // Центральная точка круга.
+                            Rectangle {
+                                x: disk.radius - 4px; y: disk.radius - 4px;
+                                width: 8px; height: 8px; border-radius: 4px;
+                                background: rgba(255, 255, 255, 0.75);
+                                border-width: 1px; border-color: rgba(0, 0, 0, 0.28);
                             }
                             // Малые точки цветов рабочей палитры.
                             for s in root.palette : Rectangle {
                                 x: disk.radius + cos(s.hue * 1deg) * disk.radius * s.sat - self.width/2;
                                 y: disk.radius + sin(s.hue * 1deg) * disk.radius * s.sat - self.height/2;
-                                width: 11px; height: 11px; border-radius: 6px;
-                                border-width: 2px; border-color: rgba(23, 25, 28, 0.8);
+                                width: 10px; height: 10px; border-radius: 5px;
+                                border-width: 2px; border-color: rgba(15, 17, 22, 0.85);
                                 background: s.color;
                             }
                             // Маркеры остальных цветов выбранной гармонии.
                             for s[index] in root.scheme-colors : Rectangle {
                                 visible: index > 0;
-                                x: disk.radius + cos(s.hue * 1deg) * disk.radius * s.sat - self.width/2;
-                                y: disk.radius + sin(s.hue * 1deg) * disk.radius * s.sat - self.height/2;
-                                width: 21px; height: 21px; border-radius: 11px;
-                                border-width: 2px; border-color: #17191c;
-                                background: s.color;
-                                Rectangle { width: 17px; height: 17px; border-width: 2px; border-color: #fff; border-radius: 9px; }
+                                x: disk.radius + cos(s.hue * 1deg) * disk.radius * s.sat - 14px;
+                                y: disk.radius + sin(s.hue * 1deg) * disk.radius * s.sat - 14px;
+                                width: 28px; height: 28px;
+                                background: transparent;
+                                Rectangle { x: 2px; y: 2px; width: 24px; height: 24px; border-radius: 12px; background: rgba(0, 0, 0, 0.30); }
+                                Rectangle {
+                                    x: 3px; y: 3px; width: 22px; height: 22px; border-radius: 11px;
+                                    border-width: 2px; border-color: #17191c;
+                                    background: s.color;
+                                    Rectangle { width: 16px; height: 16px; border-width: 2px; border-color: #fff; border-radius: 8px; }
+                                }
                             }
-                            // Базовый цвет — крупный маркер, который перетаскивают.
+                            // Базовый цвет — крупный маркер с ореолом, который перетаскивают.
                             Rectangle {
-                                x: disk.radius + cos(root.hue * 1deg) * disk.radius * root.sat - self.width/2;
-                                y: disk.radius + sin(root.hue * 1deg) * disk.radius * root.sat - self.height/2;
-                                width: 28px; height: 28px; border-radius: 14px;
-                                border-width: 2px; border-color: #17191c;
-                                background: root.current-color;
-                                Rectangle { width: 24px; height: 24px; border-width: 3px; border-color: #fff; border-radius: 12px; }
+                                x: disk.radius + cos(root.hue * 1deg) * disk.radius * root.sat - 20px;
+                                y: disk.radius + sin(root.hue * 1deg) * disk.radius * root.sat - 20px;
+                                width: 40px; height: 40px;
+                                background: transparent;
+                                Rectangle { x: 4px; y: 4px; width: 32px; height: 32px; border-radius: 16px; background: rgba(0, 0, 0, 0.34); }
+                                Rectangle { x: 1px; y: 1px; width: 38px; height: 38px; border-radius: 19px; background: transparent; border-width: 1.5px; border-color: rgba(255, 255, 255, 0.55); }
+                                Rectangle {
+                                    x: 6px; y: 6px; width: 28px; height: 28px; border-radius: 14px;
+                                    border-width: 2px; border-color: #17191c;
+                                    background: root.current-color;
+                                    Rectangle { width: 24px; height: 24px; border-width: 3px; border-color: #fff; border-radius: 12px; }
+                                }
                             }
                             TouchArea {
                                 mouse-cursor: crosshair;
@@ -539,11 +570,17 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 height: 54px; spacing: 12px;
                                 Rectangle {
-                                    width: 58px; border-radius: 10px;
+                                    width: 62px; border-radius: 12px;
                                     background: root.current-color;
+                                    border-width: 1px; border-color: rgba(255, 255, 255, 0.22);
                                     Hit { label: "Скопировать HEX"; clicked => {root.copy-text(root.hex-text);} }
                                 }
-                                Heading { text: root.hex-text; horizontal-stretch: 1; }
+                                VerticalLayout {
+                                    alignment: center; spacing: 0px;
+                                    Text { text: "Базовый цвет"; color: Theme.muted; font-size: 11px; }
+                                    Label { text: root.hex-text; font-size: 20px; font-weight: 600; horizontal-stretch: 1; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
                                 Rectangle {
                                     width: 37px;
                                     Action { icon-only: true; width: 37px; icon: root.copy-icon; label: "Скопировать HEX"; clicked => {root.copy-text(root.hex-text);} }
@@ -575,7 +612,11 @@ export component AppWindow inherits Window {
                     }
                     VerticalLayout {
                         width: 284px; spacing: 6px;
-                        Heading { text: "Гармония"; height: 28px; }
+                        HorizontalLayout {
+                            height: 28px;
+                            Heading { text: "Гармония"; horizontal-stretch: 1; }
+                            Hint { text: "подбор от базового цвета"; font-size: 11px; }
+                        }
                         if root.harmonies.length == 6 : VerticalLayout {
                             spacing: 5px;
                             for r in 3 : HorizontalLayout {
@@ -598,17 +639,33 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle { vertical-stretch: 1; }
-                        Label { text: "Комплект: клик по цвету делает его базовым"; font-size: 12px; color: Theme.muted; height: 20px; }
+                        HorizontalLayout {
+                            height: 20px;
+                            Label { text: "Комплект"; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
+                            Hint { text: "клик — базовый"; font-size: 11px; }
+                        }
                         Rectangle {
-                            height: 44px; border-radius: 9px; background: Theme.surface;
+                            height: 70px; border-radius: 10px; background: Theme.surface;
+                            border-width: 1px; border-color: rgba(255, 255, 255, 0.06);
                             HorizontalLayout {
-                                padding: 5px; spacing: 4px;
-                                for c[i] in root.scheme-colors : Rectangle {
-                                    horizontal-stretch: 1; border-radius: 6px;
-                                    background: c.color;
-                                    border-width: c.hex == root.hex-text ? 2px : 0px;
-                                    border-color: #fff;
-                                    Hit { label: "Сделать базовым " + c.hex; clicked => {root.select-scheme-color(i);} }
+                                padding: 6px; spacing: 5px;
+                                for c[i] in root.scheme-colors : VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 3px;
+                                    Rectangle {
+                                        vertical-stretch: 1; border-radius: 6px;
+                                        background: c.color;
+                                        border-width: c.hex == root.hex-text ? 2px : 1px;
+                                        border-color: c.hex == root.hex-text ? #fff : rgba(255, 255, 255, 0.14);
+                                        Hit { label: "Сделать базовым " + c.hex; clicked => {root.select-scheme-color(i);} }
+                                    }
+                                    Text {
+                                        text: c.hex;
+                                        color: c.hex == root.hex-text ? Theme.ink : Theme.muted;
+                                        font-size: 10px;
+                                        horizontal-alignment: center;
+                                        height: 13px;
+                                        overflow: elide;
+                                    }
                                 }
                             }
                         }
@@ -663,6 +720,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         height: 40px; spacing: 12px;
                         Heading { text: root.photo-name == "" ? "Цвета из изображения" : root.photo-name; horizontal-stretch: 1; }
+                        if root.photo-name != "" : Action { label: "Вставить из буфера"; disabled: root.loading; clicked => {root.paste-image();} }
                         if root.photo-name != "" : Action { label: "Другое изображение"; disabled: root.loading; clicked => {root.pick-image();} }
                     }
                     Rectangle {
@@ -682,10 +740,11 @@ export component AppWindow inherits Window {
                                 Icon { width: 52px; height: 52px; drawing: root.image-icon; ink: Theme.muted; }
                             }
                             Heading { text: "Перетащите изображение в окно"; horizontal-alignment: center; }
-                            Hint { text: "PNG, JPEG, WebP или BMP"; horizontal-alignment: center; }
+                            Hint { text: "PNG, JPEG, WebP или BMP · Ctrl+V — вставить из буфера"; horizontal-alignment: center; }
                             HorizontalLayout {
-                                alignment: center;
+                                alignment: center; spacing: 8px;
                                 Action { label: "Выбрать изображение"; primary: true; clicked => {root.pick-image();} }
+                                Action { label: "Вставить из буфера"; clicked => {root.paste-image();} }
                             }
                         }
                         if root.loading : Heading { text: "Читаем изображение…"; }

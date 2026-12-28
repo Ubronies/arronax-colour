@@ -8,16 +8,23 @@ mod update;
 
 slint::include_modules!();
 
+use anyhow::Context;
 use color::Rgb;
 use palette::{Palette as PaletteData, MAX_COLORS};
-use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+use slint::winit_030::{
+    winit::{
+        event::{ElementState, WindowEvent},
+        keyboard::{KeyCode, PhysicalKey},
+    },
+    EventResult, WinitWindowAccessor,
+};
 use slint::{Image, Model, ModelRc, SharedPixelBuffer, VecModel};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const WHEEL: u32 = 768;
+const WHEEL: u32 = 1024;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HARMONIES: [(&str, &str); 6] = [
     ("Комплементарная", "complementary"),
@@ -245,7 +252,53 @@ fn show_extracted(ui: &AppWindow, colors: Vec<extract::Dominant>) {
     );
 }
 
-fn open_image(ui: &AppWindow, path: PathBuf) {
+type Analysis = (image::RgbaImage, Vec<[f32; 3]>, Vec<extract::Dominant>);
+
+/// Общий разбор изображения для файла, перетаскивания и буфера обмена.
+fn analyze_image(img: &image::DynamicImage, k: usize) -> anyhow::Result<Analysis> {
+    let samples = extract::sample(img);
+    anyhow::ensure!(!samples.is_empty(), "Нет видимых пикселей");
+    let colors = extract::extract_colors(&samples, k);
+    let preview = if img.width() > 1100 || img.height() > 900 {
+        img.thumbnail(1100, 900).to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    Ok((preview, samples, colors))
+}
+
+/// Собирает RGBA-изображение из данных буфера обмена, отклоняя пустые и битые данные.
+fn image_from_rgba(
+    width: usize,
+    height: usize,
+    bytes: Vec<u8>,
+) -> anyhow::Result<image::RgbaImage> {
+    anyhow::ensure!(width > 0 && height > 0, "Пустое изображение");
+    anyhow::ensure!(
+        width.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(bytes.len()),
+        "Неверный размер данных изображения"
+    );
+    image::RgbaImage::from_raw(width as u32, height as u32, bytes)
+        .ok_or_else(|| anyhow::anyhow!("Не удалось разобрать изображение"))
+}
+
+fn clipboard_image() -> anyhow::Result<image::RgbaImage> {
+    let mut board = arboard::Clipboard::new().context("буфер обмена недоступен")?;
+    let data = board.get_image().map_err(|e| match e {
+        arboard::Error::ContentNotAvailable => {
+            anyhow::anyhow!("в буфере обмена нет изображения")
+        }
+        other => anyhow::anyhow!("не удалось прочитать изображение ({other})"),
+    })?;
+    image_from_rgba(data.width, data.height, data.bytes.into_owned())
+}
+
+fn start_image_analysis(
+    ui: &AppWindow,
+    name: String,
+    work: impl FnOnce() -> anyhow::Result<image::DynamicImage> + Send + 'static,
+    error_prefix: &'static str,
+) {
     if ui.get_loading() {
         return;
     }
@@ -255,31 +308,12 @@ fn open_image(ui: &AppWindow, path: PathBuf) {
     let k = ui.get_count() as usize;
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let decoded = (|| -> anyhow::Result<_> {
-            let img = image::ImageReader::open(&path)?
-                .with_guessed_format()?
-                .decode()?;
-            let samples = extract::sample(&img);
-            anyhow::ensure!(!samples.is_empty(), "Нет видимых пикселей");
-            let colors = extract::extract_colors(&samples, k);
-            let preview = if img.width() > 1100 || img.height() > 900 {
-                img.thumbnail(1100, 900).to_rgba8()
-            } else {
-                img.into_rgba8()
-            };
-            Ok((preview, samples, colors))
-        })();
+        let decoded = work().and_then(|img| analyze_image(&img, k));
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_loading(false);
             match decoded {
                 Ok((preview, samples, colors)) => {
-                    ui.set_photo_name(
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .as_ref()
-                            .into(),
-                    );
+                    ui.set_photo_name(name.into());
                     ui.set_photo(rgba_to_slint(&preview));
                     show_extracted(&ui, colors);
                     let weak = ui.as_weak();
@@ -294,11 +328,48 @@ fn open_image(ui: &AppWindow, path: PathBuf) {
                     ui.set_photo_name("".into());
                     ui.set_photo(Image::default());
                     ui.set_extracted(ModelRc::default());
-                    set_status(&ui, format!("Не удалось открыть изображение: {e}"));
+                    set_status(&ui, format!("{error_prefix}{e}"));
                 }
             }
         });
     });
+}
+
+fn open_image(ui: &AppWindow, path: PathBuf) {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    start_image_analysis(
+        ui,
+        name,
+        move || {
+            Ok(image::ImageReader::open(&path)?
+                .with_guessed_format()?
+                .decode()?)
+        },
+        "Не удалось открыть изображение: ",
+    );
+}
+
+fn paste_image(ui: &AppWindow) {
+    if ui.get_loading() {
+        return;
+    }
+    ui.set_page(2);
+    match clipboard_image() {
+        Ok(img) => start_image_analysis(
+            ui,
+            "Из буфера обмена".into(),
+            move || Ok(image::DynamicImage::ImageRgba8(img)),
+            "Не удалось открыть изображение из буфера: ",
+        ),
+        Err(e) => set_status(
+            ui,
+            format!("Не удалось вставить: {e}. Скопируйте картинку и нажмите Ctrl+V."),
+        ),
+    }
 }
 
 fn export_file_name(title: &str) -> String {
@@ -730,9 +801,29 @@ fn main() -> anyhow::Result<()> {
         }
     });
     let w = ui.as_weak();
+    ui.on_paste_image(move || {
+        if let Some(ui) = w.upgrade() {
+            paste_image(&ui);
+        }
+    });
+    let w = ui.as_weak();
+    let mut ctrl_down = false;
     ui.window().on_winit_window_event(move |_, event| {
         if let Some(ui) = w.upgrade() {
             match event {
+                WindowEvent::ModifiersChanged(modifiers) => {
+                    ctrl_down = modifiers.state().control_key();
+                }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    if ctrl_down
+                        && event.state == ElementState::Pressed
+                        && !event.repeat
+                        && event.physical_key == PhysicalKey::Code(KeyCode::KeyV)
+                        && ui.get_page() == 2
+                    {
+                        paste_image(&ui);
+                    }
+                }
                 WindowEvent::DroppedFile(path) => {
                     ui.set_dragging(false);
                     open_image(&ui, path.clone());
@@ -987,6 +1078,22 @@ mod tests {
         palette::save_all(&path, &items).unwrap();
         assert_eq!(palette::load_saved(&path).unwrap(), items);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn clipboard_rgba_is_validated_and_analyzed() {
+        // Два пикселя: красный и синий; проверяем общий конвейер вставки из буфера.
+        let bytes = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        let img = image_from_rgba(2, 1, bytes).unwrap();
+        let (preview, samples, colors) =
+            analyze_image(&image::DynamicImage::ImageRgba8(img), 2).unwrap();
+        assert_eq!((preview.width(), preview.height()), (2, 1));
+        assert_eq!(samples.len(), 2);
+        assert_eq!(colors.len(), 2);
+        assert!(image_from_rgba(2, 1, vec![0; 4]).is_err());
+        assert!(image_from_rgba(0, 0, Vec::new()).is_err());
+        let transparent = image_from_rgba(1, 1, vec![0, 0, 0, 0]).unwrap();
+        assert!(analyze_image(&image::DynamicImage::ImageRgba8(transparent), 2).is_err());
     }
 
     #[test]
