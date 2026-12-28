@@ -120,16 +120,16 @@ component Choice inherits Rectangle {
     in property <bool> selected;
     in property <bool> compact;
     callback clicked();
-    height: compact ? 56px : 74px;
+    height: compact ? 46px : 74px;
     background: hit.down ? Theme.line : selected ? Theme.selected : hit.hovered ? Theme.control : transparent;
     border-radius: 10px;
     VerticalLayout {
         padding-left: 12px; padding-right: 12px;
-        padding-top: root.compact ? 6px : 10px;
-        padding-bottom: root.compact ? 7px : 10px;
-        spacing: 6px;
-        Label { text: root.item.name; color: root.selected ? Theme.accent : Theme.ink; font-weight: 500; }
-        Strip { colors: root.item.colors; height: root.compact ? 16px : 28px; }
+        padding-top: root.compact ? 5px : 10px;
+        padding-bottom: root.compact ? 6px : 10px;
+        spacing: root.compact ? 4px : 6px;
+        Label { text: root.item.name; color: root.selected ? Theme.accent : Theme.ink; font-weight: 500; font-size: root.compact ? 13px : 14px; }
+        Strip { colors: root.item.colors; height: root.compact ? 13px : 28px; }
     }
     hit := Hit { label: root.item.name; clicked => {root.clicked();} }
 }
@@ -233,6 +233,9 @@ export component AppWindow inherits Window {
     in property <float> val;
     in property <[PaletteRow]> harmonies;
     in-out property <int> scheme;
+    in property <[Swatch]> scheme-colors;
+    in property <string> scheme-link-path;
+    in property <string> scheme-spoke-path;
     in-out property <[Swatch]> palette;
 
     in property <image> photo;
@@ -247,6 +250,8 @@ export component AppWindow inherits Window {
     callback toggle-lock(int);
     callback pick-wheel(float,float,float,bool);
     callback set-hsv(float,float,float);
+    callback select-scheme(int);
+    callback select-scheme-color(int);
     callback edit-color(string,string);
     callback copy-text(string);
     callback copy-list([Swatch]);
@@ -301,7 +306,7 @@ export component AppWindow inherits Window {
                             root.page = i;
                             root.deleting = -1;
                             root.status = i == 0 ? "Выберите набор или создайте свой вариант" :
-                                i == 1 ? "Перетащите маркер или введите цвет и нажмите Enter. Нажмите на HEX под образцом, чтобы скопировать его." :
+                                i == 1 ? "Выберите цвет на круге — комплект гармонии подберётся сам. Маркеры можно перетаскивать и выбирать." :
                                 root.ready ? "Нажмите на строку цвета, чтобы скопировать HEX" : "Выберите файл или перетащите его в окно";
                         }
                     }
@@ -465,21 +470,49 @@ export component AppWindow inherits Window {
                                 background: #000;
                                 opacity: 1 - root.val;
                             }
+                            // Связи комплекта: лучи от центра и многоугольник между цветами гармонии.
+                            Path {
+                                width: 100%; height: 100%;
+                                viewbox-width: 360; viewbox-height: 360;
+                                commands: root.scheme-spoke-path;
+                                fill: transparent;
+                                stroke: rgba(255, 255, 255, 0.78);
+                                stroke-width: 1.4px;
+                            }
+                            Path {
+                                width: 100%; height: 100%;
+                                viewbox-width: 360; viewbox-height: 360;
+                                commands: root.scheme-link-path;
+                                fill: rgba(255, 255, 255, 0.10);
+                                stroke: rgba(255, 255, 255, 0.92);
+                                stroke-width: 1.6px;
+                            }
+                            // Малые точки цветов рабочей палитры.
                             for s in root.palette : Rectangle {
                                 x: disk.radius + cos(s.hue * 1deg) * disk.radius * s.sat - self.width/2;
                                 y: disk.radius + sin(s.hue * 1deg) * disk.radius * s.sat - self.height/2;
-                                width: 17px; height: 17px; border-radius: 9px;
-                                border-width: 2px; border-color: #22252b;
+                                width: 11px; height: 11px; border-radius: 6px;
+                                border-width: 2px; border-color: rgba(23, 25, 28, 0.8);
                                 background: s.color;
-                                Rectangle { width: 14px; height: 14px; border-width: 2px; border-color: #fff; border-radius: 7px; }
                             }
+                            // Маркеры остальных цветов выбранной гармонии.
+                            for s[index] in root.scheme-colors : Rectangle {
+                                visible: index > 0;
+                                x: disk.radius + cos(s.hue * 1deg) * disk.radius * s.sat - self.width/2;
+                                y: disk.radius + sin(s.hue * 1deg) * disk.radius * s.sat - self.height/2;
+                                width: 21px; height: 21px; border-radius: 11px;
+                                border-width: 2px; border-color: #17191c;
+                                background: s.color;
+                                Rectangle { width: 17px; height: 17px; border-width: 2px; border-color: #fff; border-radius: 9px; }
+                            }
+                            // Базовый цвет — крупный маркер, который перетаскивают.
                             Rectangle {
                                 x: disk.radius + cos(root.hue * 1deg) * disk.radius * root.sat - self.width/2;
                                 y: disk.radius + sin(root.hue * 1deg) * disk.radius * root.sat - self.height/2;
-                                width: 26px; height: 26px; border-radius: 13px;
+                                width: 28px; height: 28px; border-radius: 14px;
                                 border-width: 2px; border-color: #17191c;
                                 background: root.current-color;
-                                Rectangle { width: 23px; height: 23px; border-width: 3px; border-color: #fff; border-radius: 12px; }
+                                Rectangle { width: 24px; height: 24px; border-width: 3px; border-color: #fff; border-radius: 12px; }
                             }
                             TouchArea {
                                 mouse-cursor: crosshair;
@@ -532,23 +565,39 @@ export component AppWindow inherits Window {
                                 edited(v) => {root.set-hsv(root.hue,root.sat,v);}
                             }
                             Rectangle { vertical-stretch: 1; }
-                            Action { label: "Добавить в палитру"; primary: true; clicked => {root.add-colors(false);} }
+                            Action { label: "Добавить цвет в палитру"; primary: true; clicked => {root.add-colors(false);} }
                         }
                     }
                     VerticalLayout {
                         width: 284px; spacing: 6px;
-                        Heading { text: "Гармонии"; height: 36px; }
+                        Heading { text: "Гармония"; height: 32px; }
                         for p[i] in root.harmonies : Choice {
                             item: p;
                             compact: true;
                             selected: root.scheme == i;
-                            clicked => {root.scheme = i;}
+                            clicked => {root.select-scheme(i);}
                         }
                         Rectangle { vertical-stretch: 1; }
+                        Label { text: "Комплект: клик по цвету делает его базовым"; font-size: 12px; color: Theme.muted; height: 20px; }
+                        Rectangle {
+                            height: 44px; border-radius: 9px; background: Theme.surface;
+                            HorizontalLayout {
+                                padding: 5px; spacing: 4px;
+                                for c[i] in root.scheme-colors : Rectangle {
+                                    horizontal-stretch: 1; border-radius: 6px;
+                                    background: c.color;
+                                    border-width: c.hex == root.hex-text ? 2px : 0px;
+                                    border-color: #fff;
+                                    Hit { label: "Сделать базовым " + c.hex; clicked => {root.select-scheme-color(i);} }
+                                }
+                            }
+                        }
                         HorizontalLayout {
                             height: 37px; spacing: 6px;
+                            Action { label: "В палитру"; primary: true; horizontal-stretch: 1; clicked => {root.apply-list(root.scheme-colors);} }
                             Action { label: "Добавить"; clicked => {root.add-colors(true);} }
-                            Action { label: "Заменить палитру"; clicked => {root.apply-list(root.harmonies[root.scheme].colors);} }
+                            Action { icon-only: true; width: 37px; icon: root.copy-icon; label: "Копировать комплект"; clicked => {root.copy-list(root.scheme-colors);} }
+                            Action { icon-only: true; width: 37px; icon: root.save-icon; label: "Сохранить комплект"; clicked => {root.save-list(root.harmonies[root.scheme].name, root.scheme-colors);} }
                         }
                     }
                 }

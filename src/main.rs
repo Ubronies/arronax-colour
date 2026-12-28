@@ -19,12 +19,13 @@ use std::time::Duration;
 
 const WHEEL: u32 = 768;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HARMONIES: [(&str, &str); 5] = [
+const HARMONIES: [(&str, &str); 6] = [
     ("Комплементарная", "complementary"),
     ("Аналоговая", "analogous"),
     ("Триада", "triadic"),
     ("Сплит", "split"),
-    ("Тетрада", "tetradic"),
+    ("Квадрат", "tetradic"),
+    ("Прямоугольник", "rectangle"),
 ];
 
 fn wheel_image() -> Image {
@@ -91,6 +92,47 @@ fn rows(list: &[PaletteData]) -> ModelRc<PaletteRow> {
     )
 }
 
+/// Координаты маркеров комплекта в системе viewbox 360×360 (центр 180,180).
+fn scheme_paths(colors: &[Swatch]) -> (String, String) {
+    let pts: Vec<(f32, f32)> = colors
+        .iter()
+        .map(|s| {
+            let (sin, cos) = s.hue.to_radians().sin_cos();
+            (180. + cos * s.sat * 180., 180. + sin * s.sat * 180.)
+        })
+        .collect();
+    let spokes = pts
+        .iter()
+        .map(|(x, y)| format!("M 180 180 L {x:.1} {y:.1}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let link = if pts.len() >= 2 {
+        let mut path = format!("M {:.1} {:.1}", pts[0].0, pts[0].1);
+        for (x, y) in &pts[1..] {
+            path.push_str(&format!(" L {x:.1} {y:.1}"));
+        }
+        path.push_str(" Z");
+        path
+    } else {
+        String::new()
+    };
+    (link, spokes)
+}
+
+fn update_scheme(ui: &AppWindow) {
+    let index = ui.get_scheme().clamp(0, HARMONIES.len() as i32 - 1) as usize;
+    let colors = ui
+        .get_harmonies()
+        .row_data(index)
+        .map(|r| r.colors)
+        .unwrap_or_default();
+    let list: Vec<Swatch> = colors.iter().collect();
+    let (link, spokes) = scheme_paths(&list);
+    ui.set_scheme_colors(colors);
+    ui.set_scheme_link_path(link.into());
+    ui.set_scheme_spoke_path(spokes.into());
+}
+
 fn set_hsv(ui: &AppWindow, h: f32, s: f32, v: f32) {
     // Не переводим координаты обратно из 8-битного RGB при движении мыши.
     ui.set_hue(h);
@@ -108,6 +150,7 @@ fn set_hsv(ui: &AppWindow, h: f32, s: f32, v: f32) {
             .iter()
             .map(|&(name, kind)| row(name, color::harmony(c, kind))),
     ));
+    update_scheme(ui);
 }
 
 fn select(ui: &AppWindow, c: Rgb) {
@@ -246,7 +289,13 @@ fn open_image(ui: &AppWindow, path: PathBuf) {
                         }
                     });
                 }
-                Err(e) => set_status(&ui, format!("Не удалось открыть изображение: {e}")),
+                Err(e) => {
+                    // Не оставляем на экране палитру и превью предыдущего файла.
+                    ui.set_photo_name("".into());
+                    ui.set_photo(Image::default());
+                    ui.set_extracted(ModelRc::default());
+                    set_status(&ui, format!("Не удалось открыть изображение: {e}"));
+                }
             }
         });
     });
@@ -413,9 +462,60 @@ fn setup_editor(ui: &AppWindow) {
         }
     });
     let w = ui.as_weak();
+    ui.on_select_scheme(move |index| {
+        let Some(ui) = w.upgrade() else { return };
+        let index = index.clamp(0, HARMONIES.len() as i32 - 1);
+        ui.set_scheme(index);
+        update_scheme(&ui);
+        let count = ui.get_scheme_colors().row_count();
+        set_status(
+            &ui,
+            format!(
+                "{}: {} цветов. Нажмите «В палитру», чтобы перенести комплект.",
+                HARMONIES[index as usize].0, count
+            ),
+        );
+    });
+    let w = ui.as_weak();
+    ui.on_select_scheme_color(move |i| {
+        let Some(ui) = w.upgrade() else { return };
+        if let Some(c) = ui.get_scheme_colors().row_data(i as usize) {
+            select(&ui, rgb(&c));
+        }
+    });
+    let w = ui.as_weak();
     ui.on_pick_wheel(move |dx, dy, radius, press| {
         let Some(ui) = w.upgrade() else { return };
         if press {
+            let scheme = ui.get_scheme_colors();
+            // Маркеры комплекта: клик по любому, кроме базового, делает его новым базовым.
+            if scheme.row_count() > 0 {
+                let dist = |c: &Swatch| {
+                    let (sin, cos) = c.hue.to_radians().sin_cos();
+                    (dx - cos * c.sat * radius).hypot(dy - sin * c.sat * radius)
+                };
+                let base_d = scheme
+                    .row_data(0)
+                    .map(|c| dist(&c))
+                    .unwrap_or(f32::INFINITY);
+                if base_d > 14. {
+                    let other = scheme
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .map(|(i, c)| (i, dist(&c)))
+                        .min_by(|a, b| a.1.total_cmp(&b.1));
+                    if let Some((i, d)) = other {
+                        if d <= 13. {
+                            if let Some(c) = scheme.row_data(i) {
+                                select(&ui, rgb(&c));
+                                set_status(&ui, format!("Базовый цвет комплекта — {}", c.hex));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             let nearest = ui
                 .get_palette()
                 .iter()
@@ -426,7 +526,7 @@ fn setup_editor(ui: &AppWindow) {
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((c, d)) = nearest {
-                if d <= 12. {
+                if d <= 10. {
                     select(&ui, rgb(&c));
                     return;
                 }
@@ -717,6 +817,37 @@ mod tests {
         ui.invoke_edit_color("HEX".into(), "bad!".into());
         assert_eq!(ui.get_hex_text(), "#00FF00");
         assert!(ui.get_status().contains("HEX"));
+
+        // Комплект гармонии следует за базовым цветом и выбранной схемой.
+        ui.invoke_select_scheme(5);
+        assert_eq!(ui.get_scheme(), 5);
+        ui.invoke_edit_color("HEX".into(), "#FF0000".into());
+        assert_eq!(ui.get_scheme_colors().row_count(), 4);
+        assert_eq!(ui.get_scheme_colors().row_data(0).unwrap().hex, "#FF0000");
+        assert!(ui.get_scheme_link_path().ends_with('Z'));
+        assert_eq!(ui.get_scheme_spoke_path().matches("M 180 180").count(), 4);
+
+        // Клик по маркеру комплементарного цвета делает его базовым.
+        ui.invoke_select_scheme(0);
+        ui.invoke_edit_color("HEX".into(), "#FF0000".into());
+        ui.invoke_pick_wheel(-100., 0., 100., true);
+        assert_eq!(ui.get_hex_text(), "#00FFFF");
+        assert_eq!(ui.get_scheme_colors().row_count(), 2);
+    }
+
+    #[test]
+    fn scheme_paths_connect_markers() {
+        let c = |hue: f32, sat: f32| Swatch {
+            hue,
+            sat,
+            ..Default::default()
+        };
+        let (link, spokes) = scheme_paths(&[c(0., 1.), c(180., 1.)]);
+        assert_eq!(spokes.matches("M 180 180").count(), 2);
+        assert!(link.ends_with(" Z"));
+        assert!(link.contains("L"));
+        let (empty, _) = scheme_paths(&[c(0., 1.)]);
+        assert!(empty.is_empty());
     }
 
     #[test]

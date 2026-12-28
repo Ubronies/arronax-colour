@@ -57,15 +57,25 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 
 pub fn parse_latest(body: &str) -> Result<ReleaseInfo> {
     let r: Release = serde_json::from_str(body).context("Не удалось разобрать ответ GitHub")?;
-    ensure!(!r.draft && !r.prerelease, "Последний релиз не является стабильным");
+    ensure!(
+        !r.draft && !r.prerelease,
+        "Последний релиз не является стабильным"
+    );
     let version = r.tag_name.trim_start_matches('v').to_string();
-    ensure!(semver::Version::parse(&version).is_ok(), "Неверный номер версии релиза");
+    ensure!(
+        semver::Version::parse(&version).is_ok(),
+        "Неверный номер версии релиза"
+    );
     let download_url = r
         .assets
         .iter()
         .find(|a| a.name == EXE_ASSET)
         .map(|a| a.browser_download_url.clone());
-    Ok(ReleaseInfo { version, html_url: r.html_url, download_url })
+    Ok(ReleaseInfo {
+        version,
+        html_url: r.html_url,
+        download_url,
+    })
 }
 
 /// Возвращает `Some`, только если на GitHub есть более новая стабильная версия.
@@ -83,16 +93,28 @@ pub fn check() -> Result<Option<ReleaseInfo>> {
     if status != 200 {
         bail!("GitHub вернул ошибку {status}");
     }
-    let body = r.body_mut().read_to_string().context("Не удалось прочитать ответ GitHub")?;
+    let body = r
+        .body_mut()
+        .read_to_string()
+        .context("Не удалось прочитать ответ GitHub")?;
     let info = parse_latest(&body)?;
     Ok(is_newer(&info.version, env!("CARGO_PKG_VERSION")).then_some(info))
 }
 
 /// Скачивает `arronax-colour.exe` и запускает скрытый скрипт замены после выхода приложения.
 pub fn download_and_install(info: &ReleaseInfo) -> Result<()> {
-    let url = info.download_url.as_deref().context("В релизе нет файла arronax-colour.exe")?;
-    ensure!(url.starts_with("https://github.com/"), "Неожиданный адрес загрузки");
-    let r = agent(180).get(url).call().map_err(|_| anyhow::anyhow!("Не удалось загрузить обновление"))?;
+    let url = info
+        .download_url
+        .as_deref()
+        .context("В релизе нет файла arronax-colour.exe")?;
+    ensure!(
+        url.starts_with("https://github.com/"),
+        "Неожиданный адрес загрузки"
+    );
+    let r = agent(180)
+        .get(url)
+        .call()
+        .map_err(|_| anyhow::anyhow!("Не удалось загрузить обновление"))?;
     let status = r.status().as_u16();
     if status != 200 {
         bail!("GitHub вернул ошибку {status} при загрузке обновления");
@@ -103,8 +125,14 @@ pub fn download_and_install(info: &ReleaseInfo) -> Result<()> {
         .take(MAX_SIZE + 1)
         .read_to_end(&mut data)
         .context("Загрузка прервалась")?;
-    ensure!(data.len() as u64 > 64 * 1024 && data.len() as u64 <= MAX_SIZE, "Недопустимый размер обновления");
-    ensure!(data.starts_with(b"MZ"), "Скачанный файл не является программой Windows");
+    ensure!(
+        data.len() as u64 > 64 * 1024 && data.len() as u64 <= MAX_SIZE,
+        "Недопустимый размер обновления"
+    );
+    ensure!(
+        data.starts_with(b"MZ"),
+        "Скачанный файл не является программой Windows"
+    );
 
     let current = std::env::current_exe().context("Не удалось определить путь к программе")?;
     let dir = std::env::temp_dir().join(format!("arronax-colour-update-{}", std::process::id()));
@@ -122,21 +150,31 @@ pub fn download_and_install(info: &ReleaseInfo) -> Result<()> {
          $copied = $false\r\n\
          try {{ Copy-Item -LiteralPath $new -Destination $cur -Force -ErrorAction Stop; $copied = $true }} catch {{}}\r\n\
          if ($copied) {{ Start-Process -FilePath $cur }} else {{ Start-Process -FilePath $new }}\r\n\
-         if ($copied) {{ Remove-Item -LiteralPath $new -Force }}\r\n",
+         if ($copied) {{ Remove-Item -LiteralPath $new -Force }}\r\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n\
+         Remove-Item -LiteralPath (Split-Path $PSCommandPath) -Force -ErrorAction SilentlyContinue\r\n",
         pid = std::process::id(),
         new = quote(&new_exe),
         cur = quote(&current),
     );
     std::fs::write(&script_path, script)?;
     let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&script_path);
+    cmd.args([
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(&script_path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    cmd.spawn().context("Не удалось запустить установку обновления")?;
+    cmd.spawn()
+        .context("Не удалось запустить установку обновления")?;
     Ok(())
 }
 
@@ -176,10 +214,10 @@ mod tests {
 
     #[test]
     fn rejects_draft_and_prerelease() {
-        let draft = r#"{"tag_name":"v1.0.0","html_url":"x","draft":true,"prerelease":false,"assets":[]}"#;
+        let draft =
+            r#"{"tag_name":"v1.0.0","html_url":"x","draft":true,"prerelease":false,"assets":[]}"#;
         assert!(parse_latest(draft).is_err());
         let pre = r#"{"tag_name":"v1.0.0-beta","html_url":"x","draft":false,"prerelease":true,"assets":[]}"#;
         assert!(parse_latest(pre).is_err());
     }
 }
-

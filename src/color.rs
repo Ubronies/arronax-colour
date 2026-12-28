@@ -163,6 +163,7 @@ pub fn offsets(kind: &str) -> &'static [f32] {
         "triadic" => &[0.0, 120.0, 240.0],
         "split" => &[0.0, 150.0, 210.0],
         "tetradic" => &[0.0, 90.0, 180.0, 270.0],
+        "rectangle" => &[0.0, 60.0, 180.0, 240.0],
         _ => &[0.0],
     }
 }
@@ -268,7 +269,20 @@ mod tests {
         assert_eq!(harmony(base, "triadic").len(), 3);
         assert_eq!(harmony(base, "split").len(), 3);
         assert_eq!(harmony(base, "tetradic").len(), 4);
+        assert_eq!(harmony(base, "rectangle").len(), 4);
         assert_eq!(harmony(base, "complementary")[0], base);
         assert_eq!(harmony(base, "unknown"), vec![base]);
+    }
+
+    #[test]
+    fn square_and_rectangle_differ_by_angles() {
+        let base = Rgb::new(200, 60, 60);
+        let (h, _, _) = base.to_hsv();
+        let hue = |c: Rgb| c.to_hsv().0;
+        let sq = harmony(base, "tetradic");
+        assert!((hue(sq[1]) - (h + 90.0).rem_euclid(360.0)).abs() < 1.5);
+        let rect = harmony(base, "rectangle");
+        assert!((hue(rect[1]) - (h + 60.0).rem_euclid(360.0)).abs() < 1.5);
+        assert!((hue(rect[3]) - (h + 240.0).rem_euclid(360.0)).abs() < 1.5);
     }
 }
