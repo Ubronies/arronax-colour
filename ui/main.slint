@@ -6,6 +6,10 @@ export struct Swatch {
 
 export struct PaletteRow { name: string, colors: [Swatch] }
 
+export struct RefCard {
+    idx: int, title: string, author: string, license: string, score: int, thumb: image, palette: [Swatch],
+}
+
 global Theme {
     out property <color> canvas: #151619;
     out property <color> surface: #1d1f23;
@@ -112,6 +116,59 @@ component Strip inherits Rectangle {
     clip: true;
     HorizontalLayout {
         for s in root.colors : Rectangle { background: s.color; horizontal-stretch: 1; }
+    }
+}
+
+component RefCardView inherits Rectangle {
+    in property <RefCard> card;
+    in property <bool> selected;
+    callback clicked();
+    background: root.selected ? Theme.selected : Theme.surface;
+    border-radius: 12px;
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? Theme.accent : rgba(255, 255, 255, 0.07);
+    HorizontalLayout {
+        padding: 8px; spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 110px; height: 92px; border-radius: 8px;
+                background: #101114;
+                clip: true;
+                Image { width: 100%; height: 100%; source: root.card.thumb; image-fit: cover; }
+            }
+        }
+        VerticalLayout {
+            vertical-stretch: 1; alignment: start; spacing: 2px;
+            Label { text: root.card.title; font-weight: 600; font-size: 13px; }
+            Hint { text: root.card.author; font-size: 11px; }
+            Hint { text: "Совпадение " + root.card.score + "% · " + root.card.license; font-size: 11px; color: Theme.accent; }
+            Rectangle { vertical-stretch: 1; }
+            Strip { colors: root.card.palette; height: 12px; }
+        }
+    }
+    Hit { label: "Открыть референс " + root.card.title; clicked => { root.clicked(); } }
+}
+
+component SearchField inherits Rectangle {
+    in-out property <string> text;
+    height: 37px;
+    background: Theme.canvas;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: entry.has-focus ? Theme.accent : Theme.line;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 10px; spacing: 8px;
+        Hint { width: 138px; text: "Ключевые слова:"; vertical-alignment: center; }
+        entry := TextInput {
+            horizontal-stretch: 1;
+            color: Theme.ink;
+            selection-background-color: Theme.selected;
+            font-size: 14px;
+            vertical-alignment: center;
+            text <=> root.text;
+            accessible-label: "Ключевые слова для поиска";
+        }
     }
 }
 
@@ -247,6 +304,20 @@ export component AppWindow inherits Window {
     in-out property <int> count: 6;
     private property <bool> ready: extracted.length > 0 && !loading;
 
+    in-out property <[RefCard]> search-results;
+    in-out property <string> search-query;
+    in property <bool> search-loading;
+    in property <string> search-message;
+    in property <int> search-selected: -1;
+    in property <image> ref-photo;
+    in property <string> ref-title;
+    in property <string> ref-author;
+    in property <string> ref-license;
+    in property <string> ref-source;
+    in property <string> ref-link;
+    in property <[Swatch]> ref-palette;
+    in property <int> ref-score;
+
     callback generate(int);
     callback toggle-lock(int);
     callback pick-wheel(float,float,float,bool);
@@ -268,6 +339,12 @@ export component AppWindow inherits Window {
     callback export-image();
     callback check-update();
     callback install-update();
+    callback search-images();
+    callback select-ref(int);
+    callback copy-ref-image();
+    callback save-ref-image();
+    callback open-ref-source();
+    callback open-pinterest();
 
     private property <string> copy-icon: "M9 8 H20 V21 H9 Z M15 5 V3 H4 V16 H6";
     private property <string> close-icon: "M6 6 L18 18 M18 6 L6 18";
@@ -296,14 +373,15 @@ export component AppWindow inherits Window {
             }
             Rectangle { horizontal-stretch: 1; }
             Rectangle {
-                width: 460px; height: 48px; border-radius: 11px;
+                width: 500px; height: 48px; border-radius: 11px;
                 background: Theme.surface;
                 HorizontalLayout {
                     padding: 5px; spacing: 4px;
-                    for title[i] in ["Наборы","Круги","Изображение"] : Action {
+                    for title[i] in ["Наборы","Круги","Изображение","Поиск"] : Action {
                         size: 38px;
                         icon: i == 0 ? "M3 4 H21 V20 H3 Z M9 4 V20 M15 4 V20" :
-                              i == 1 ? "M12 2 A10 10 0 1 1 11.99 2 M12 8 A4 4 0 1 1 11.99 8 M12 2 V8 M3.34 17 L8.54 14 M20.66 17 L15.46 14" : root.image-icon;
+                              i == 1 ? "M12 2 A10 10 0 1 1 11.99 2 M12 8 A4 4 0 1 1 11.99 8 M12 2 V8 M3.34 17 L8.54 14 M20.66 17 L15.46 14" :
+                              i == 2 ? root.image-icon : "M10.5 4 A6.5 6.5 0 1 1 10.49 4 M15.5 15.5 L21 21";
                         label: title;
                         quiet: true;
                         selected: root.page == i;
@@ -312,7 +390,8 @@ export component AppWindow inherits Window {
                             root.deleting = -1;
                             root.status = i == 0 ? "Выберите набор или создайте свой вариант" :
                                 i == 1 ? "Выберите цвет на круге — комплект гармонии подберётся сам. Маркеры можно перетаскивать и выбирать." :
-                                root.ready ? "Нажмите на строку цвета, чтобы скопировать HEX" : "Выберите файл или перетащите его в окно";
+                                i == 2 ? (root.ready ? "Нажмите на строку цвета, чтобы скопировать HEX" : "Выберите файл или перетащите его в окно") :
+                                (root.search-results.length == 0 ? "Поиск референсов по рабочей палитре через Openverse" : root.search-message);
                         }
                     }
                 }
@@ -810,6 +889,101 @@ export component AppWindow inherits Window {
                         height: 37px; spacing: 8px;
                         Action { width: 187px; label: "В избранное"; icon: root.star-icon; disabled: !root.ready; clicked => {root.save-list("Из изображения",root.extracted);} }
                         Action { label: "В палитру"; primary: true; disabled: !root.ready; clicked => {root.apply-list(root.extracted);} }
+                    }
+                }
+            }
+            if root.page == 3 : HorizontalLayout {
+                padding: 22px; spacing: 22px;
+                VerticalLayout {
+                    horizontal-stretch: 1; spacing: 10px;
+                    HorizontalLayout {
+                        height: 34px; spacing: 10px;
+                        Heading { text: "Референсы по палитре"; horizontal-stretch: 1; }
+                        Action { label: "Pinterest в браузере"; quiet: true; clicked => {root.open-pinterest();} }
+                    }
+                    HorizontalLayout {
+                        height: 37px; spacing: 8px;
+                        SearchField { text <=> root.search-query; horizontal-stretch: 1; }
+                        Action { label: root.search-loading ? "Ищем…" : "Найти по палитре"; primary: true; disabled: root.search-loading || root.palette.length == 0; clicked => {root.search-images();} }
+                    }
+                    HorizontalLayout {
+                        height: 22px; spacing: 6px;
+                        Hint { text: "Палитра поиска:"; font-size: 12px; }
+                        for s in root.palette : Rectangle { width: 20px; height: 14px; border-radius: 4px; background: s.color; border-width: 1px; border-color: rgba(255, 255, 255, 0.24); }
+                        Hint {
+                            text: root.palette.length == 0 ? "пуста — соберите цвета в «Кругах» или перенесите из «Изображения» кнопкой «В палитру»" :
+                                "Openverse: открытый API, свободные лицензии (CC0, PDM, CC BY, BY-SA)";
+                            font-size: 11px; horizontal-stretch: 1;
+                        }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        if root.search-loading : VerticalLayout {
+                            alignment: center; spacing: 8px;
+                            Heading { text: "Ищем изображения…"; horizontal-alignment: center; }
+                            Hint { text: "Загружаем превью и сравниваем их палитры с вашей"; horizontal-alignment: center; }
+                        }
+                        if !root.search-loading && root.search-results.length == 0 : VerticalLayout {
+                            alignment: center; spacing: 10px;
+                            Rectangle { height: 52px; Icon { width: 44px; height: 44px; drawing: "M10.5 4 A6.5 6.5 0 1 1 10.49 4 M15.5 15.5 L21 21"; ink: Theme.muted; } }
+                            Heading { text: "Найдите референсы под вашу палитру"; horizontal-alignment: center; }
+                            Hint {
+                                text: "Соберите палитру в «Кругах» или перенесите цвета из «Изображения» кнопкой «В палитру», затем нажмите «Найти по палитре». Можно добавить ключевые слова.";
+                                wrap: word-wrap; width: 85%; horizontal-alignment: center;
+                            }
+                            if root.search-message != "" : Hint { text: root.search-message; color: Theme.accent; horizontal-alignment: center; wrap: word-wrap; width: 85%; }
+                        }
+                        if !root.search-loading && root.search-results.length > 0 : VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                height: (parent.height - 16px) / 3; spacing: 8px;
+                                RefCardView { card: root.search-results[0]; selected: root.search-selected == 0; clicked => {root.select-ref(0);} }
+                                if root.search-results.length > 1 : RefCardView { card: root.search-results[1]; selected: root.search-selected == 1; clicked => {root.select-ref(1);} }
+                            }
+                            HorizontalLayout {
+                                height: (parent.height - 16px) / 3; spacing: 8px;
+                                if root.search-results.length > 2 : RefCardView { card: root.search-results[2]; selected: root.search-selected == 2; clicked => {root.select-ref(2);} }
+                                if root.search-results.length > 3 : RefCardView { card: root.search-results[3]; selected: root.search-selected == 3; clicked => {root.select-ref(3);} }
+                            }
+                            HorizontalLayout {
+                                height: (parent.height - 16px) / 3; spacing: 8px;
+                                if root.search-results.length > 4 : RefCardView { card: root.search-results[4]; selected: root.search-selected == 4; clicked => {root.select-ref(4);} }
+                                if root.search-results.length > 5 : RefCardView { card: root.search-results[5]; selected: root.search-selected == 5; clicked => {root.select-ref(5);} }
+                            }
+                        }
+                    }
+                    if root.search-message != "" && root.search-results.length > 0 : Hint { text: root.search-message; font-size: 11px; }
+                }
+                VerticalLayout {
+                    width: 330px; spacing: 8px;
+                    Heading { text: "Выбранное изображение"; height: 34px; }
+                    Rectangle {
+                        height: 168px; background: Theme.surface; border-radius: 12px; clip: true;
+                        if root.search-selected >= 0 : Image { width: 100%; height: 100%; source: root.ref-photo; image-fit: contain; }
+                        if root.search-selected < 0 : Hint { text: "Выберите карточку слева"; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    if root.search-selected >= 0 : VerticalLayout {
+                        spacing: 6px;
+                        Strip { colors: root.ref-palette; height: 22px; }
+                        Label { text: root.ref-title; font-weight: 600; font-size: 14px; }
+                        Hint { text: root.ref-author + " · " + root.ref-license + " · " + root.ref-source; font-size: 11px; }
+                        Hint { text: "Совпадение палитры: " + root.ref-score + "%"; color: Theme.accent; font-size: 12px; }
+                        Rectangle { height: 2px; }
+                        HorizontalLayout {
+                            height: 37px; spacing: 6px;
+                            Action { label: "Копировать картинку"; primary: true; horizontal-stretch: 1; clicked => {root.copy-ref-image();} }
+                            Action { icon-only: true; width: 37px; icon: root.copy-icon; label: "Копировать ссылку на источник"; clicked => {root.copy-text(root.ref-link);} }
+                        }
+                        HorizontalLayout {
+                            height: 37px; spacing: 6px;
+                            Action { label: "Открыть источник"; horizontal-stretch: 1; clicked => {root.open-ref-source();} }
+                            Action { icon-only: true; width: 37px; icon: root.download-icon; label: "Сохранить картинку"; clicked => {root.save-ref-image();} }
+                        }
+                        HorizontalLayout {
+                            height: 37px; spacing: 6px;
+                            Action { label: "Палитру в избранное"; icon: root.star-icon; horizontal-stretch: 1; clicked => {root.save-list(root.ref-title, root.ref-palette);} }
+                            Action { label: "В палитру"; primary: true; horizontal-stretch: 1; clicked => {root.apply-list(root.ref-palette);} }
+                        }
                     }
                 }
             }

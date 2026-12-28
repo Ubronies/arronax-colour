@@ -6,6 +6,7 @@ mod dropdata;
 mod extract;
 mod generator;
 mod palette;
+mod search;
 mod update;
 
 slint::include_modules!();
@@ -599,6 +600,91 @@ fn handle_drop(ui: &AppWindow, content: dropdata::DropContent) {
                 ),
             );
         }
+    }
+}
+
+struct RefResult {
+    hit: search::SearchHit,
+    thumb: image::RgbaImage,
+}
+
+fn ref_card(idx: usize, r: &RefResult) -> RefCard {
+    RefCard {
+        idx: idx as i32,
+        title: r.hit.title.clone().into(),
+        author: r.hit.author.clone().into(),
+        license: r.hit.license.clone().into(),
+        score: r.hit.score as i32,
+        thumb: rgba_to_slint(&r.thumb),
+        palette: model(r.hit.palette.iter().map(|&c| swatch(c))),
+    }
+}
+
+fn set_ref_selected(ui: &AppWindow, r: &RefResult, idx: usize) {
+    ui.set_search_selected(idx as i32);
+    ui.set_ref_photo(rgba_to_slint(&r.thumb));
+    ui.set_ref_title(r.hit.title.clone().into());
+    ui.set_ref_author(r.hit.author.clone().into());
+    ui.set_ref_license(r.hit.license.clone().into());
+    ui.set_ref_source(r.hit.source.clone().into());
+    ui.set_ref_link(r.hit.landing_url.clone().into());
+    ui.set_ref_score(r.hit.score as i32);
+    ui.set_ref_palette(model(r.hit.palette.iter().map(|&c| swatch(c))));
+}
+
+fn copy_rgba_to_clipboard(img: &image::RgbaImage) -> anyhow::Result<()> {
+    let mut board = arboard::Clipboard::new().context("буфер обмена недоступен")?;
+    let (w, h) = img.dimensions();
+    board
+        .set_image(arboard::ImageData {
+            width: w as usize,
+            height: h as usize,
+            bytes: std::borrow::Cow::Borrowed(img.as_raw()),
+        })
+        .context("Не удалось записать картинку в буфер обмена")?;
+    Ok(())
+}
+
+fn open_external_url(url: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "Недопустимая ссылка"
+    );
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(url)
+            .spawn()
+            .context("Не удалось открыть браузер")?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .context("Не удалось открыть браузер")?;
+    }
+    Ok(())
+}
+
+fn safe_file_stem(title: &str) -> String {
+    let clean: String = title
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let clean = clean.trim_matches('_');
+    if clean.is_empty() {
+        "reference".into()
+    } else {
+        clean.to_string()
     }
 }
 
@@ -1417,6 +1503,242 @@ fn main() -> anyhow::Result<()> {
                     }
                 });
             });
+        });
+    }
+
+    // Поиск референсов по палитре через открытый Openverse API.
+    let ref_results: Arc<Mutex<Vec<RefResult>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let w = ui.as_weak();
+        let store = ref_results.clone();
+        ui.on_search_images(move || {
+            let Some(ui) = w.upgrade() else { return };
+            if ui.get_search_loading() {
+                return;
+            }
+            let colors: Vec<Rgb> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
+            if colors.is_empty() {
+                ui.set_search_message(
+                    "Рабочая палитра пуста — соберите цвета в «Кругах» или перенесите из «Изображения» кнопкой «В палитру»."
+                        .into(),
+                );
+                set_status(
+                    &ui,
+                    "Для поиска референсов сначала соберите рабочую палитру",
+                );
+                return;
+            }
+            let keywords = ui.get_search_query().to_string();
+            ui.set_search_loading(true);
+            ui.set_search_selected(-1);
+            ui.set_search_results(model(std::iter::empty::<RefCard>()));
+            ui.set_search_message("Ищем изображения в Openverse…".into());
+            set_status(&ui, "Ищем референсы по палитре…");
+            let weak = w.clone();
+            let store2 = store.clone();
+            std::thread::spawn(move || {
+                let res: anyhow::Result<(Vec<RefResult>, u64)> = (|| {
+                    let (hits, total) = search::fetch_openverse(&colors, &keywords)?;
+                    let mut out = Vec::new();
+                    for mut hit in hits.into_iter().take(12) {
+                        let Ok(img) = search::download_thumbnail(&hit.thumbnail_url) else {
+                            continue;
+                        };
+                        let samples = extract::sample(&img);
+                        if samples.is_empty() {
+                            continue;
+                        }
+                        let extracted = extract::extract_colors(&samples, 6);
+                        let palette: Vec<Rgb> = extracted.iter().map(|c| c.color).collect();
+                        hit.score = search::score_match(&colors, &palette);
+                        hit.palette = palette;
+                        let thumb = if img.width() > 360 || img.height() > 240 {
+                            img.thumbnail(360, 240).to_rgba8()
+                        } else {
+                            img.to_rgba8()
+                        };
+                        out.push(RefResult { hit, thumb });
+                    }
+                    out.sort_by_key(|a| std::cmp::Reverse(a.hit.score));
+                    out.truncate(6);
+                    Ok((out, total))
+                })();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_search_loading(false);
+                    match res {
+                        Ok((results, total)) => {
+                            let n = results.len();
+                            let cards: Vec<RefCard> = results
+                                .iter()
+                                .enumerate()
+                                .map(|(i, r)| ref_card(i, r))
+                                .collect();
+                            if let Some(first) = results.first() {
+                                set_ref_selected(&ui, first, 0);
+                            } else {
+                                ui.set_search_selected(-1);
+                            }
+                            *store2.lock().unwrap() = results;
+                            ui.set_search_results(model(cards.into_iter()));
+                            if n == 0 {
+                                let msg = format!(
+                                    "Не удалось получить превью (Openverse нашёл {total} совпадений). Попробуйте другие ключевые слова или проверьте интернет."
+                                );
+                                ui.set_search_message(msg.clone().into());
+                                set_status(&ui, msg);
+                            } else {
+                                ui.set_search_message(
+                                    format!(
+                                        "Openverse: найдено {total}, показано {n}. Выберите карточку для подробностей."
+                                    )
+                                    .into(),
+                                );
+                                set_status(&ui, format!("Показано {n} референсов по палитре"));
+                            }
+                        }
+                        Err(e) => {
+                            ui.set_search_results(model(std::iter::empty::<RefCard>()));
+                            let msg = format!("Поиск не удался: {e}");
+                            ui.set_search_message(msg.clone().into());
+                            set_status(&ui, msg);
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let store = ref_results.clone();
+        ui.on_select_ref(move |idx| {
+            let Some(ui) = w.upgrade() else { return };
+            let guard = store.lock().unwrap();
+            if let Some(r) = guard.get(idx as usize) {
+                set_ref_selected(&ui, r, idx as usize);
+                set_status(
+                    &ui,
+                    format!("Выбран референс «{}» — {}", r.hit.title, r.hit.license),
+                );
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let store = ref_results.clone();
+        ui.on_copy_ref_image(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let selected = ui.get_search_selected();
+            let Some((url, title)) = (|| {
+                let g = store.lock().ok()?;
+                let r = g.get(selected as usize)?;
+                Some((r.hit.image_url.clone(), r.hit.title.clone()))
+            })() else {
+                return;
+            };
+            set_status(&ui, "Скачиваем изображение для копирования…");
+            let weak = w.clone();
+            std::thread::spawn(move || {
+                let res: anyhow::Result<image::RgbaImage> = (|| {
+                    let bytes = search::download_bytes(&url, 64 * 1024 * 1024, 25)?;
+                    Ok(image::load_from_memory(&bytes)
+                        .context("Не удалось распознать изображение")?
+                        .to_rgba8())
+                })();
+                let _ = weak.upgrade_in_event_loop(move |ui| match res {
+                    Ok(rgba) => match copy_rgba_to_clipboard(&rgba) {
+                        Ok(()) => set_status(
+                            &ui,
+                            format!("Изображение «{title}» скопировано в буфер обмена"),
+                        ),
+                        Err(e) => {
+                            set_status(&ui, format!("Не удалось скопировать изображение: {e}"))
+                        }
+                    },
+                    Err(e) => set_status(
+                        &ui,
+                        format!("Не удалось скачать изображение для копирования: {e}"),
+                    ),
+                });
+            });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let store = ref_results.clone();
+        ui.on_save_ref_image(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let selected = ui.get_search_selected();
+            let Some((url, title)) = (|| {
+                let g = store.lock().ok()?;
+                let r = g.get(selected as usize)?;
+                Some((r.hit.image_url.clone(), r.hit.title.clone()))
+            })() else {
+                return;
+            };
+            let Some(mut path) = rfd::FileDialog::new()
+                .add_filter("Изображение", &["jpg", "jpeg", "png", "webp", "gif", "bmp"])
+                .set_file_name(format!("{}.jpg", safe_file_stem(&title)))
+                .save_file()
+            else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("jpg");
+            }
+            set_status(&ui, "Сохраняем изображение…");
+            let weak = w.clone();
+            std::thread::spawn(move || {
+                let res = (|| -> anyhow::Result<()> {
+                    let bytes = search::download_bytes(&url, 64 * 1024 * 1024, 25)?;
+                    std::fs::write(&path, &bytes)
+                        .with_context(|| format!("Не удалось записать файл {}", path.display()))?;
+                    Ok(())
+                })();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    match res {
+                        Ok(()) => {
+                            set_status(&ui, format!("Изображение сохранено: {}", path.display()))
+                        }
+                        Err(e) => set_status(&ui, format!("Не удалось сохранить изображение: {e}")),
+                    }
+                });
+            });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_open_ref_source(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let link = ui.get_ref_link().to_string();
+            if link.is_empty() {
+                set_status(&ui, "Источник не выбран");
+                return;
+            }
+            match open_external_url(&link) {
+                Ok(()) => set_status(&ui, "Источник открыт в браузере"),
+                Err(e) => set_status(&ui, format!("Не удалось открыть источник: {e}")),
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_open_pinterest(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let colors: Vec<Rgb> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
+            let keywords = ui.get_search_query().to_string();
+            if colors.is_empty() && keywords.trim().is_empty() {
+                set_status(
+                    &ui,
+                    "Соберите палитру или введите ключевые слова для поиска Pinterest в браузере",
+                );
+                return;
+            }
+            let url = search::pinterest_search_url(&colors, &keywords);
+            match open_external_url(&url) {
+                Ok(()) => set_status(&ui, "Pinterest открыт в браузере"),
+                Err(e) => set_status(&ui, format!("Не удалось открыть браузер: {e}")),
+            }
         });
     }
 
