@@ -844,13 +844,13 @@ fn run_uninstall() -> anyhow::Result<()> {
     let script = format!(
         "\u{feff}$ErrorActionPreference = 'SilentlyContinue'\r\n\
          Wait-Process -Id {pid} -Timeout 60\r\n\
-         Start-Sleep -Milliseconds 500\r\n\
+         Start-Sleep -Milliseconds 800\r\n\
          Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Rusty Inc\\Arronax Colour.lnk') -Force\r\n\
          Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Rusty Inc\\Удалить Arronax Colour.lnk') -Force\r\n\
          $desktop = [Environment]::GetFolderPath('Desktop')\r\n\
          Remove-Item -LiteralPath (Join-Path $desktop 'Arronax Colour.lnk') -Force\r\n\
          Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{7E4B8D3A-6C21-4F6B-9E2A-3A5C1D9B7F50}}_is1' -Recurse -Force\r\n\
-         Remove-Item -LiteralPath '{dir}' -Recurse -Force\r\n\
+         for ($i = 0; $i -lt 12; $i++) {{ Remove-Item -LiteralPath '{dir}' -Recurse -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath '{dir}')) {{ break }}; Start-Sleep -Milliseconds 500 }}\r\n\
          if (Test-Path \"$env:SystemRoot\\System32\\ie4uinit.exe\") {{ Start-Process -FilePath \"$env:SystemRoot\\System32\\ie4uinit.exe\" -ArgumentList '-show' -WindowStyle Hidden -Wait }}\r\n\
          Remove-Item -LiteralPath $PSCommandPath -Force\r\n\
          Remove-Item -LiteralPath (Split-Path $PSCommandPath) -Force\r\n",

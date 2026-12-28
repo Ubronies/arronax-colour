@@ -6,7 +6,7 @@
 
 ## Установка
 
-Запустите `ArronaxColour-Setup-0.7.0.exe` — права администратора не нужны. Установщик ставит приложение для текущего пользователя:
+Запустите `ArronaxColour-Setup-0.7.1.exe` — права администратора не нужны. Установщик ставит приложение для текущего пользователя:
 
 - программа: `%LOCALAPPDATA%\Programs\ArronaxColour\arronax-colour.exe`;
 - ярлыки: «Пуск» → `Rusty Inc` → `Arronax Colour` и `Удалить Arronax Colour`; по желанию — ярлык на рабочем столе;
@@ -73,3 +73,4 @@ cargo build --release
 - [Иконка](assets/arronax-colour.ico) и [генератор иконки](tools/make-icon.ps1), [установщик Inno Setup](installer/arronax-colour.iss), [ресурсы сборки](build.rs).
 
 [Лицензия MIT](LICENSE)
+
