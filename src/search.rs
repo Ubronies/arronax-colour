@@ -1,16 +1,24 @@
-//! Поиск референсов по палитре через открытый API Openverse (без ключей и логинов).
-//! Pinterest API без OAuth-токена недоступен, а веб-поиск запрещён robots.txt/ToS,
-//! поэтому в приложении используются только легальные открытые источники.
+//! Поиск референсов и локальное сравнение цветов превью.
+
+mod subject;
 
 use crate::color::Rgb;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::io::Read;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const OPENVERSE_SEARCH: &str = "https://api.openverse.org/v1/images/";
-const USER_AGENT: &str = "ArronaxColour/0.15 (desktop palette reference search; https://github.com/Ubronies/arronax-colour)";
+const USER_AGENT: &str = concat!(
+    "ArronaxColour/",
+    env!("CARGO_PKG_VERSION"),
+    " (desktop palette reference search; https://github.com/Ubronies/arronax-colour)"
+);
+const FURRY_GALLERY: &str = "Furry in art";
+const COMMONS_PROVIDER: &str = "Wikimedia Commons";
+pub const FURBOORU_PROVIDER: &str = "Furbooru";
+const FURBOORU_CDN: &str = "https://furrycdn.org/img/";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,7 +161,16 @@ pub const THEMES: &[ThemePreset] = &[
             "creature",
             "fauna",
             "fox",
+            "foxes",
+            "raccoon",
+            "hare",
+            "squirrel",
+            "leopard",
+            "zebra",
+            "panda",
+            "lynx",
             "wolf",
+            "wolves",
             "cat",
             "cats",
             "dog",
@@ -294,19 +311,7 @@ pub const THEMES: &[ThemePreset] = &[
         label: "Фурри",
         query: "furry art",
         terms: &[
-            "furry",
-            "furryart",
-            "anthro",
-            "anthropomorphic",
-            "fursona",
-            "fursonas",
-            "kemono",
-            "werewolf",
-            "creature",
-            "character",
-            "oc",
-            "fursona_ref",
-            "refsheet",
+            "furry", "furryart", "fursona", "fursonas", "kemono", "protogen", "manokit",
         ],
         exclude: &[
             "sunset",
@@ -340,15 +345,22 @@ pub const THEMES: &[ThemePreset] = &[
             "bug",
             "bugs",
             "beetle",
+            "beetles",
             "butterfly",
+            "butterflies",
             "moth",
+            "moths",
             "bee",
+            "bees",
             "spider",
             "mantis",
             "ant",
             "dragonfly",
-            "wing",
-            "wings",
+            "dragonflies",
+            "wasp",
+            "cicada",
+            "grasshopper",
+            "ladybird",
             "caterpillar",
             "ladybug",
         ],
@@ -505,7 +517,16 @@ fn translate_word(word: &str) -> Option<&'static str> {
         "фурри" | "антропоморф" | "антропоморфы" | "антро" => {
             "furry"
         }
-        "насекомое" | "насекомые" | "жук" | "жуки" => "insect",
+        "насекомое" | "насекомые" => "insect",
+        "жук" | "жуки" => "beetle",
+        "стрекоза" | "стрекозы" => "dragonfly",
+        "мотылёк" | "мотылек" | "мотыльки" => "moth",
+        "пчела" | "пчёлы" | "пчелы" => "bee",
+        "богомол" | "богомолы" => "mantis",
+        "енот" | "еноты" => "raccoon",
+        "тигр" | "тигры" => "tiger",
+        "заяц" | "зайцы" => "hare",
+        "кролик" | "кролики" => "rabbit",
         "бабочка" | "бабочки" => "butterfly",
         "морской" | "морские" | "морская" | "океан" | "океана" | "подводный" | "подводные" => {
             "sea"
@@ -675,8 +696,6 @@ pub fn text_reject_reason(
         ("tileable", "бесшовная текстура"),
         ("texture", "текстура"),
         ("wallpaper", "обои"),
-        ("white background", "белый фон"),
-        ("isolated on", "изолированный объект"),
         ("pelt", "шкура"),
         ("pelts", "шкура"),
         ("animal hide", "шкура"),
@@ -723,7 +742,6 @@ pub fn text_reject_reason(
                     | "taxidermy"
                     | "rug"
                     | "carpet"
-                    | "white background"
                     | "screenshot"
             );
             if theme_index != 0 || hard_for_all {
@@ -732,6 +750,52 @@ pub fn text_reject_reason(
         }
     }
     None
+}
+
+pub fn is_furry_theme(theme_index: usize) -> bool {
+    theme_by_index(theme_index).id == "furry"
+}
+
+pub fn is_furry_gallery_hit(hit: &SearchHit) -> bool {
+    hit.source == FURBOORU_PROVIDER
+        || (hit.source == COMMONS_PROVIDER && hit.tags.iter().any(|tag| tag == FURRY_GALLERY))
+}
+
+fn furry_gallery_matches(hit: &SearchHit, keywords: &str) -> bool {
+    let metadata = format!("{} {}", hit.title, hit.tags.join(" ")).to_lowercase();
+    let words: Vec<_> = metadata.split(|c: char| !c.is_alphanumeric()).collect();
+    if [
+        "advert",
+        "advertisement",
+        "advertising",
+        "photo",
+        "photos",
+        "photograph",
+        "photographs",
+        "nudity",
+        "explicit",
+        "yiff",
+        "doodle",
+        "scribble",
+        "sketchbook",
+    ]
+    .iter()
+    .any(|word| words.contains(word))
+        || ["work in progress", "coloring page", "(base)"]
+            .iter()
+            .any(|term| metadata.contains(term))
+    {
+        return false;
+    }
+    keywords
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .all(|word| {
+            words.contains(&word)
+                || words.iter().any(|w| {
+                    w.strip_suffix("es") == Some(word) || w.strip_suffix('s') == Some(word)
+                })
+        })
 }
 
 /// Проставляет тематическую оценку и отбрасывает мусор (мемы/иконки/шкуры)
@@ -754,6 +818,11 @@ pub fn prepare_themed_hits(hits: &mut Vec<SearchHit>, theme_index: usize) -> usi
             matched += 1;
             continue;
         }
+        if is_furry_theme(theme_index) && is_furry_gallery_hit(hit) {
+            hit.theme_score = 100;
+            matched += 1;
+            continue;
+        }
         let (score, tags) = theme_match(theme_index, &hit.title, &hit.tags, &hit.author);
         hit.theme_score = score;
         // Показываем именно совпавшие с темой теги, а не первые попавшиеся.
@@ -764,6 +833,40 @@ pub fn prepare_themed_hits(hits: &mut Vec<SearchHit>, theme_index: usize) -> usi
     }
     hits.retain(|h| !h.theme.starts_with("Отсеяно:") && (theme_index == 0 || h.theme_score > 0));
     matched
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorMode {
+    Scene,
+    Object,
+}
+
+pub const NO_OBJECT: &str = "не удалось отделить объект от фона";
+
+pub fn analyze_reference(
+    img: &image::RgbaImage,
+    target: &[Rgb],
+    mode: ColorMode,
+) -> Result<(ImageQuality, Vec<Rgb>), &'static str> {
+    let mask;
+    let region = match mode {
+        ColorMode::Scene => img,
+        ColorMode::Object => {
+            mask = subject::foreground(img).ok_or(NO_OBJECT)?;
+            &mask
+        }
+    };
+    let samples = crate::extract::sample(region);
+    if samples.is_empty() {
+        return Err("нет видимых пикселей");
+    }
+    let palette: Vec<_> = crate::extract::extract_colors(&samples, 6)
+        .into_iter()
+        .map(|c| c.color)
+        .collect();
+    let mut quality = assess_image(region, target, &palette);
+    (quality.width, quality.height) = img.dimensions();
+    Ok((quality, palette))
 }
 
 /// Метрики картинки для проверки, что палитра реально присутствует,
@@ -777,11 +880,20 @@ pub struct ImageQuality {
     pub white_fraction: f32,
     pub colorful_share: f32,
     pub dominant_share: f32,
+    pub match_score: u8,
+    matching_colors: usize,
+    requested_colors: usize,
 }
 
 pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> ImageQuality {
     let (w, h) = img.dimensions();
-    let target_labs: Vec<[f32; 3]> = target.iter().map(|c| c.oklab()).collect();
+    let mut target_labs = Vec::new();
+    for color in target {
+        let lab = color.oklab();
+        if !target_labs.iter().any(|&chosen| dist(lab, chosen) <= 0.045) {
+            target_labs.push(lab);
+        }
+    }
     let palette_labs: Vec<[f32; 3]> = palette.iter().map(|c| c.oklab()).collect();
     let mut q = ImageQuality {
         width: w,
@@ -791,7 +903,6 @@ pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> 
     if w == 0 || h == 0 || palette_labs.is_empty() {
         return q;
     }
-    let total = (w as u64) * (h as u64);
     let mut step = 1u32;
     while ((w / step) as u64) * ((h / step) as u64) > 4096 {
         step += 1;
@@ -806,6 +917,7 @@ pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> 
     let mut colorful = 0u32;
     let mut target_hits = 0u32;
     let mut palette_hits = 0u32;
+    let mut support = vec![0.0; target_labs.len()];
     let mut bins: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut y = 0u32;
     while y < h {
@@ -826,8 +938,17 @@ pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> 
                 if s > 0.18 && l > 0.12 && l < 0.90 {
                     colorful += 1;
                 }
-                if !target_labs.is_empty() && min_dist(lab, &target_labs) <= 0.16 {
-                    target_hits += 1;
+                let nearest = target_labs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &target)| (index, dist(lab, target)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((index, distance)) = nearest {
+                    if distance <= 0.16 {
+                        target_hits += 1;
+                    }
+                    let affinity = ((0.155 - distance) / 0.11).clamp(0.0, 1.0);
+                    support[index] += affinity;
                 }
                 if min_dist(lab, &palette_labs) <= 0.14 {
                     palette_hits += 1;
@@ -837,7 +958,6 @@ pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> 
         }
         y += step;
     }
-    let _ = total;
     if pixels > 0 {
         q.white_fraction = white as f32 / pixels as f32;
         q.colorful_share = colorful as f32 / pixels as f32;
@@ -845,6 +965,21 @@ pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> 
         q.palette_coverage = palette_hits as f32 / pixels as f32;
         let dominant = bins.values().copied().max().unwrap_or(0);
         q.dominant_share = dominant as f32 / pixels as f32;
+        if !support.is_empty() {
+            let foreground = pixels as f32;
+            let coverage = support.iter().sum::<f32>() / foreground;
+            let available = support
+                .iter()
+                .map(|area| (area / (foreground * 0.05)).min(1.0))
+                .sum::<f32>()
+                / support.len() as f32;
+            q.matching_colors = support
+                .iter()
+                .filter(|&&area| area >= foreground * 0.04)
+                .count();
+            q.requested_colors = support.len();
+            q.match_score = (100.0 * (coverage * available).sqrt()).round() as u8;
+        }
     }
     q
 }
@@ -857,20 +992,31 @@ fn target_is_colorful(target: &[Rgb]) -> bool {
     avg > 0.22
 }
 
-/// Проверяет, что картинка подходит как референс окраса: не иконка/не белая шкурка,
-/// не почти однотонная, и в ней реально присутствуют цвета палитры.
-pub fn image_reject_reason(q: &ImageQuality, target: &[Rgb]) -> Option<&'static str> {
+/// Отбрасывает технически слабые превью и изображения мимо палитры.
+pub fn image_reject_reason(
+    q: &ImageQuality,
+    target: &[Rgb],
+    from_furry_gallery: bool,
+) -> Option<&'static str> {
     if q.width < 160 || q.height < 160 || (q.width as u64 * q.height as u64) < 50_000 {
         return Some("слишком маленькая картинка (похоже на иконку)");
     }
-    if q.white_fraction > 0.52 {
+    let needed = q
+        .requested_colors
+        .div_ceil(2)
+        .max(2)
+        .min(q.requested_colors);
+    if !target.is_empty() && (q.match_score < 40 || q.matching_colors < needed) {
+        return Some("слабое совпадение с палитрой");
+    }
+    if !from_furry_gallery && q.white_fraction > 0.52 {
         return Some("белый фон или однотонная белая шкурка");
     }
     // С5: сплошная яркая заливка/почти однотонный фон — не референс окраса.
     if q.dominant_share > 0.90 {
         return Some("однотонная заливка или почти однотонный фон");
     }
-    if target_is_colorful(target) {
+    if !from_furry_gallery && target_is_colorful(target) {
         if q.colorful_share < 0.08 {
             return Some("почти однотонная/серая картинка без нужных цветов");
         }
@@ -882,19 +1028,6 @@ pub fn image_reject_reason(q: &ImageQuality, target: &[Rgb]) -> Option<&'static 
         return Some("почти однотонная картинка");
     }
     None
-}
-
-/// Корректирует совпадение палитры с учётом реального покрытия пикселей:
-/// картинка, где цветов палитры мало, получает меньший процент.
-pub fn quality_adjusted_score(base: u8, q: &ImageQuality, target: &[Rgb]) -> u8 {
-    let coverage = (0.55 * q.target_coverage + 0.45 * q.palette_coverage).clamp(0.0, 1.0);
-    let colorful_factor = if target_is_colorful(target) {
-        0.60 + 0.40 * (q.colorful_share / 0.30).min(1.0)
-    } else {
-        1.0
-    };
-    let value = base as f32 * (0.72 + 0.28 * coverage) * colorful_factor;
-    value.round().clamp(1.0, 100.0) as u8
 }
 
 /// Итоговая оценка: для темы 65% палитра + 35% тема, для «Все» — только палитра.
@@ -1150,6 +1283,9 @@ pub fn fetch_openverse_page(
 
 /// Скачивает байты по http(s)-ссылке с ограничением размера.
 pub fn download_bytes(url: &str, max_bytes: u64, timeout_secs: u64) -> Result<Vec<u8>> {
+    if url.starts_with(FURBOORU_CDN) {
+        return furbooru_bytes(url, max_bytes, timeout_secs);
+    }
     if !is_http_url(url) {
         bail!("Недопустимая ссылка");
     }
@@ -1189,6 +1325,7 @@ pub fn download_thumbnail(url: &str) -> Result<image::DynamicImage> {
     reader.decode().context("Не удалось распознать превью")
 }
 
+#[cfg(test)]
 fn lab(c: Rgb) -> [f32; 3] {
     c.oklab()
 }
@@ -1199,6 +1336,7 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// Симметричное расстояние между палитрами в OKLab: среднее ближайших расстояний
 /// от каждого цвета целевой палитры к палитре изображения и наоборот.
+#[cfg(test)]
 pub fn palette_distance(target: &[Rgb], candidate: &[Rgb]) -> f32 {
     if target.is_empty() || candidate.is_empty() {
         return 1.0;
@@ -1215,6 +1353,7 @@ pub fn palette_distance(target: &[Rgb], candidate: &[Rgb]) -> f32 {
 }
 
 /// Оценка совпадения палитры изображения с целевой, 1..100.
+#[cfg(test)]
 pub fn score_match(target: &[Rgb], candidate: &[Rgb]) -> u8 {
     if target.is_empty() || candidate.is_empty() {
         return 1;
@@ -1226,9 +1365,15 @@ pub fn score_match(target: &[Rgb], candidate: &[Rgb]) -> u8 {
 
 /// URL поиска Pinterest для открытия в браузере (без скрапинга и API-ключей).
 pub fn pinterest_search_url(colors: &[Rgb], keywords: &str, theme_index: usize) -> String {
+    let query = build_search_query(colors, keywords, theme_index, true);
+    let query = if is_furry_theme(theme_index) {
+        query.replacen("furry art", "furry character illustration", 1)
+    } else {
+        query
+    };
     format!(
         "https://www.pinterest.com/search/pins/?q={}",
-        encode_query(&build_search_query(colors, keywords, theme_index, true))
+        encode_query(&query)
     )
 }
 
@@ -1399,6 +1544,7 @@ const COMMONS_API: &str = "https://commons.wikimedia.org/w/api.php";
 #[derive(Clone, Debug, PartialEq)]
 pub enum SearchCursor {
     Openverse { page: usize },
+    Furbooru { page: usize, mode: ColorMode },
     WikimediaSearch { query: String, offset: usize },
     WikimediaCategory { category: String, cont: String },
     Pinterest { bookmark: String },
@@ -1414,6 +1560,222 @@ pub struct FetchOutcome {
     pub note: Option<String>,
     /// Курсор следующей порции результатов; None — больше результатов нет.
     pub next: Option<SearchCursor>,
+}
+
+#[derive(Default)]
+struct FurbooruCache {
+    entries: std::collections::VecDeque<(String, Instant, Vec<u8>)>,
+    retry_at: Option<Instant>,
+}
+
+fn furbooru_bytes(url: &str, limit: u64, timeout_secs: u64) -> Result<Vec<u8>> {
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<FurbooruCache>> = LazyLock::new(Mutex::default);
+    const CAPACITY: usize = 32 * 1024 * 1024;
+    let now = Instant::now();
+    {
+        let mut cache = CACHE.lock().unwrap();
+        cache.entries.retain(|(_, expiry, _)| *expiry > now);
+        if let Some((_, _, body)) = cache.entries.iter().find(|(key, _, _)| key == url) {
+            ensure!(body.len() as u64 <= limit, "Ответ Furbooru слишком большой");
+            return Ok(body.clone());
+        }
+        ensure!(
+            cache.retry_at.is_none_or(|until| until <= now),
+            "Furbooru просит повторить запрос позже"
+        );
+    }
+    let response = agent(timeout_secs)
+        .get(url)
+        .call()
+        .context("Нет связи с Furbooru")?;
+    let status = response.status().as_u16();
+    let header = |name| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    if matches!(status, 429 | 503) {
+        let seconds = header("retry-after")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(60);
+        CACHE.lock().unwrap().retry_at =
+            Instant::now().checked_add(Duration::from_secs(seconds.max(1)));
+        bail!("Furbooru временно недоступен ({status})");
+    }
+    ensure!(status == 200, "Furbooru вернул ошибку {status}");
+    let control = header("cache-control").unwrap_or("");
+    let age = header("age")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let ttl = if control
+        .split(',')
+        .any(|v| matches!(v.trim(), "no-store" | "no-cache"))
+    {
+        0
+    } else {
+        control
+            .split(',')
+            .find_map(|v| v.trim().strip_prefix("max-age=")?.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_sub(age)
+            .min(3600)
+    };
+    let mut body = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(limit + 1)
+        .read_to_end(&mut body)?;
+    ensure!(
+        !body.is_empty() && body.len() as u64 <= limit,
+        "Недопустимый размер ответа Furbooru"
+    );
+    if ttl > 0 && body.len() <= CAPACITY {
+        let mut cache = CACHE.lock().unwrap();
+        let mut size = cache
+            .entries
+            .iter()
+            .map(|(_, _, bytes)| bytes.len())
+            .sum::<usize>();
+        while size + body.len() > CAPACITY || cache.entries.len() >= 128 {
+            if let Some((_, _, bytes)) = cache.entries.pop_front() {
+                size -= bytes.len();
+            }
+        }
+        cache.entries.push_back((
+            url.to_owned(),
+            Instant::now() + Duration::from_secs(ttl),
+            body.clone(),
+        ));
+    }
+    Ok(body)
+}
+
+#[derive(Deserialize)]
+struct FurbooruPage {
+    total: u64,
+    images: Vec<FurbooruImage>,
+}
+
+#[derive(Deserialize)]
+struct FurbooruImage {
+    id: u64,
+    score: i32,
+    #[serde(default)]
+    hidden_from_users: bool,
+    mime_type: String,
+    tags: Vec<String>,
+    #[serde(default)]
+    source_urls: Vec<String>,
+    representations: std::collections::HashMap<String, String>,
+}
+
+impl FurbooruImage {
+    fn into_hit(self) -> Option<SearchHit> {
+        let tags = self.tags;
+        if self.hidden_from_users
+            || self.score < 25
+            || !matches!(
+                self.mime_type.as_str(),
+                "image/jpeg" | "image/png" | "image/webp"
+            )
+            || !tags.iter().any(|tag| tag == "safe")
+            || !tags.iter().any(|tag| tag == "anthro")
+            || tags.iter().any(|tag| {
+                matches!(
+                    tag.as_str(),
+                    "suggestive"
+                        | "questionable"
+                        | "explicit"
+                        | "nudity"
+                        | "partial nudity"
+                        | "sexualized"
+                        | "fetish"
+                        | "sketch"
+                        | "ai generated"
+                )
+            })
+        {
+            return None;
+        }
+        let source = self
+            .source_urls
+            .into_iter()
+            .find(|url| url.starts_with("https://"))?;
+        let image = |kind: &str| {
+            self.representations
+                .get(kind)
+                .filter(|url| url.starts_with(FURBOORU_CDN))
+                .cloned()
+        };
+        let mut names = tags.iter().filter_map(|tag| tag.strip_prefix("artist:"));
+        let name = names.next()?.to_owned();
+        let author = std::iter::once(name.as_str())
+            .chain(names)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let title = tags
+            .iter()
+            .find_map(|tag| {
+                tag.strip_prefix("oc:")
+                    .or_else(|| tag.strip_prefix("character:"))
+            })
+            .map(|name| shorten(name, 64))
+            .unwrap_or_else(|| format!("Иллюстрация Furbooru №{}", self.id));
+        Some(SearchHit {
+            id: format!("furbooru-{}", self.id),
+            attribution: format!("«{title}» — {author}. Оригинал: {source}. Furbooru: https://furbooru.org/images/{}", self.id),
+            title, author, license: "Проверьте права у автора".to_owned(), license_url: String::new(),
+            source: FURBOORU_PROVIDER.to_owned(), landing_url: source,
+            image_url: image("full")?, thumbnail_url: image("medium")?,
+            score: 0, palette: Vec::new(), tags, theme: String::new(), theme_score: 0, rank_score: 0,
+        })
+    }
+}
+
+fn furbooru_query(keywords: &str, mode: ColorMode) -> String {
+    let style = match mode {
+        ColorMode::Scene => "digital painting OR detailed background",
+        ColorMode::Object => "simple background OR transparent background OR white background",
+    };
+    let mut query = format!(
+        "safe, anthro, ({style}), score.gte:25, -nudity, -sexualized, -sketch, -ai generated"
+    );
+    for word in normalize_keywords(keywords)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(6)
+    {
+        query.push_str(", ");
+        query.push_str(word);
+    }
+    query
+}
+
+fn fetch_furbooru(keywords: &str, page: usize, mode: ColorMode) -> Result<FetchOutcome> {
+    const PAGE_SIZE: usize = 24;
+    let query = furbooru_query(keywords, mode);
+    let url = format!("https://furbooru.org/api/v1/json/search/images?q={}&per_page={PAGE_SIZE}&page={page}&sf=wilson_score&sd=desc", encode_query(&query));
+    let body = furbooru_bytes(&url, MAX_RESPONSE, 8)?;
+    let result: FurbooruPage =
+        serde_json::from_slice(&body).context("Не удалось разобрать ответ Furbooru")?;
+    let more = !result.images.is_empty() && result.total > page.saturating_mul(PAGE_SIZE) as u64;
+    Ok(FetchOutcome {
+        hits: result
+            .images
+            .into_iter()
+            .filter_map(FurbooruImage::into_hit)
+            .collect(),
+        total: result.total,
+        provider: FURBOORU_PROVIDER.to_owned(),
+        note: None,
+        next: more.then_some(SearchCursor::Furbooru {
+            page: page + 1,
+            mode,
+        }),
+    })
 }
 
 #[derive(Deserialize)]
@@ -1609,18 +1971,18 @@ fn parse_commons_page(body: &str) -> Result<ParsedCommons> {
                 .collect();
         }
         let license_url = meta_value(&info.extmetadata, "LicenseUrl");
+        let attribution = format!("«{title}» — {author}, {license}. Источник: {landing}");
         hits.push(SearchHit {
             id: format!("commons-{page_id}"),
             title,
             author,
             license,
             license_url,
-            source: "Wikimedia Commons".to_string(),
+            source: COMMONS_PROVIDER.to_string(),
             landing_url: landing,
             image_url,
             thumbnail_url: thumb_url,
-            attribution: "Wikimedia Commons (свободная лицензия); подробности на странице файла"
-                .to_string(),
+            attribution,
             score: 0,
             palette: Vec::new(),
             tags,
@@ -1649,12 +2011,16 @@ fn fetch_commons_category(
     cont: Option<&str>,
 ) -> Result<(Vec<SearchHit>, u64, Option<String>)> {
     let title = format!("Category:{category}");
+    let page_size = if category == FURRY_GALLERY { 32 } else { 16 };
     let mut url = format!(
-        "{COMMONS_API}?action=query&format=json&generator=categorymembers&gcmtitle={}&gcmtype=file&gcmlimit=16&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiurlwidth=480&origin=*",
+        "{COMMONS_API}?action=query&format=json&generator=categorymembers&gcmtitle={}&gcmtype=file&gcmlimit={page_size}&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiurlwidth=480",
         encode_query(&title)
     );
     if let Some(c) = cont.filter(|c| !c.is_empty()) {
-        url.push_str(&format!("&gcmcontinue={}", encode_query(c)));
+        url.push_str(&format!(
+            "&gcmcontinue={}&continue=gcmcontinue%7C%7C",
+            encode_query(c)
+        ));
     }
     let r = agent(8)
         .get(&url)
@@ -1671,8 +2037,59 @@ fn fetch_commons_category(
         .take(MAX_RESPONSE)
         .read_to_string(&mut body)
         .context("Не удалось прочитать ответ Wikimedia Commons")?;
-    let p = parse_commons_page(&body)?;
+    let mut p = parse_commons_page(&body)?;
+    // Участие в запрошенной категории известно даже при сокращённом списке тегов.
+    let tag = category.replace('_', " ");
+    for hit in &mut p.hits {
+        if !hit.tags.contains(&tag) {
+            hit.tags.push(tag.clone());
+        }
+    }
     Ok((p.hits, p.total, p.gcmcontinue))
+}
+
+fn fetch_furry_gallery(
+    keywords: &str,
+    theme_index: usize,
+    mut cursor: Option<String>,
+    is_current: impl Fn() -> bool,
+) -> Result<FetchOutcome> {
+    let keywords = normalize_keywords(keywords);
+    let mut hits = Vec::new();
+    let mut total = 0;
+    for _ in 0..4 {
+        ensure!(is_current(), "Поиск отменён");
+        let (page, count, next) = fetch_commons_category(FURRY_GALLERY, cursor.as_deref())?;
+        hits = page
+            .into_iter()
+            .filter(|hit| {
+                furry_gallery_matches(hit, &keywords)
+                    && text_reject_reason(
+                        theme_index,
+                        &hit.title,
+                        &hit.tags,
+                        &hit.author,
+                        &hit.source,
+                    )
+                    .is_none()
+            })
+            .collect();
+        total += count;
+        cursor = next.filter(|next| Some(next) != cursor.as_ref());
+        if !hits.is_empty() || cursor.is_none() {
+            break;
+        }
+    }
+    Ok(FetchOutcome {
+        hits,
+        total,
+        provider: COMMONS_PROVIDER.to_owned(),
+        note: None,
+        next: cursor.map(|cont| SearchCursor::WikimediaCategory {
+            category: FURRY_GALLERY.to_owned(),
+            cont,
+        }),
+    })
 }
 
 fn commons_category_for(theme_id: &str) -> Option<&'static str> {
@@ -1731,7 +2148,9 @@ fn fetch_wikimedia_first(
     colors: &[Rgb],
     keywords: &str,
     theme_index: usize,
+    is_current: impl Fn() -> bool,
 ) -> Result<FetchOutcome> {
+    ensure!(is_current(), "Поиск отменён");
     let theme = theme_by_index(theme_index);
     let kw = normalize_keywords(keywords);
     // С2: при уточняющих ключевых словах сначала ищем по ним, а не по общей категории.
@@ -1782,21 +2201,17 @@ fn fetch_wikimedia_first(
             "cats" => "cat",
             "dogs" => "dog",
             "dragons" => "dragon",
-            "furry" => "anthropomorphic art",
             "insects" => "insect",
             "sea" => "sea life",
             "nature" => "botanical",
             _ => theme.query,
         };
-        if kw.is_empty() {
-            push(broad.to_string());
-        } else {
-            push(theme.query.to_string());
-        }
+        push(join(broad));
     }
     candidates.truncate(2);
     let mut last_err: Option<anyhow::Error> = None;
     for q in candidates {
+        ensure!(is_current(), "Поиск отменён");
         match fetch_commons_search(&q, 0) {
             Ok((hits, total, next_offset)) if !hits.is_empty() => {
                 let next = next_offset.map(|offset| SearchCursor::WikimediaSearch {
@@ -1815,7 +2230,8 @@ fn fetch_wikimedia_first(
             Err(e) => last_err = Some(e),
         }
     }
-    if let Some(cat) = commons_category_for(theme.id) {
+    ensure!(is_current(), "Поиск отменён");
+    if let Some(cat) = commons_category_for(theme.id).filter(|_| !kw.is_empty()) {
         if let Ok((hits, total, next_cont)) = fetch_commons_category(cat, None) {
             if !hits.is_empty() {
                 let next = next_cont.map(|cont| SearchCursor::WikimediaCategory {
@@ -1852,58 +2268,45 @@ pub fn fetch_first_page(
     colors: &[Rgb],
     keywords: &str,
     theme_index: usize,
+    mode: ColorMode,
+    is_current: impl Fn() -> bool,
 ) -> Result<FetchOutcome> {
-    match fetch_openverse_page(colors, keywords, theme_index, 1) {
-        Ok((hits, total, more)) if !hits.is_empty() => Ok(FetchOutcome {
-            hits,
-            total,
-            provider: "Openverse".to_string(),
-            note: None,
-            next: more.then_some(SearchCursor::Openverse { page: 2 }),
-        }),
-        Ok((_, total, _)) => match fetch_wikimedia_first(colors, keywords, theme_index) {
-            Ok(wm) if !wm.hits.is_empty() => Ok(FetchOutcome {
-                hits: wm.hits,
-                total: wm.total,
-                provider: "Wikimedia Commons".to_string(),
-                note: Some(format!(
-                    "Openverse не дал результатов (совпадений: {total}); показан резерв — Wikimedia Commons."
-                )),
-                next: wm.next,
-            }),
-            Ok(_) => Ok(FetchOutcome {
-                hits: Vec::new(),
+    ensure!(is_current(), "Поиск отменён");
+    if is_furry_theme(theme_index) {
+        let note = match fetch_furbooru(keywords, 1, mode) {
+            Ok(page) if !page.hits.is_empty() || page.next.is_some() => return Ok(page),
+            Ok(_) => "В Furbooru ничего не найдено. Проверили резерв Wikimedia Commons.",
+            Err(_) => "Furbooru недоступен. Проверили резерв Wikimedia Commons.",
+        };
+        let mut reserve =
+            fetch_furry_gallery(keywords, theme_index, None, is_current).with_context(|| note)?;
+        reserve.note = Some(note.to_owned());
+        return Ok(reserve);
+    }
+    let reason = match fetch_openverse_page(colors, keywords, theme_index, 1) {
+        Ok((hits, total, more)) if !hits.is_empty() => {
+            return Ok(FetchOutcome {
+                hits,
                 total,
                 provider: "Openverse".to_string(),
                 note: None,
-                next: None,
-            }),
-            Err(we) => Err(anyhow::anyhow!(
-                "Openverse не дал результатов (совпадений: {total}); резерв Wikimedia Commons: {we:#}"
-            )),
-        },
-        Err(e) if e.to_string().contains("ограничил частоту") => {
-            match fetch_wikimedia_first(colors, keywords, theme_index) {
-                Ok(wm) if !wm.hits.is_empty() => Ok(FetchOutcome {
-                    hits: wm.hits,
-                    total: wm.total,
-                    provider: "Wikimedia Commons".to_string(),
-                    note: Some(
-                        "Openverse ограничил частоту запросов (анонимный лимит) — показан резерв Wikimedia Commons; попробуйте позже или получите ключ API."
-                            .to_string(),
-                    ),
-                    next: wm.next,
-                }),
-                Ok(_) => Err(anyhow::anyhow!(
-                    "{e} Резерв Wikimedia Commons не дал результатов."
-                )),
-                Err(we) => Err(anyhow::anyhow!(
-                    "{e} Резерв Wikimedia Commons: {we:#}"
-                )),
-            }
+                next: more.then_some(SearchCursor::Openverse { page: 2 }),
+            })
         }
-        Err(e) => Err(e),
-    }
+        Ok(_) => "Openverse не дал результатов.",
+        Err(e) if e.to_string().contains("ограничил частоту") => {
+            "Openverse ограничил частоту запросов."
+        }
+        Err(e) => return Err(e),
+    };
+    let mut reserve = fetch_wikimedia_first(colors, keywords, theme_index, is_current)
+        .map_err(|e| anyhow::anyhow!("{reason} Резерв Wikimedia Commons: {e:#}"))?;
+    let detail = reserve
+        .note
+        .as_deref()
+        .unwrap_or("Проверили резерв Wikimedia Commons.");
+    reserve.note = Some(format!("{reason} {detail}"));
+    Ok(reserve)
 }
 
 /// Следующая страница по курсору (Openverse page, Wikimedia offset/continue, Pinterest bookmark).
@@ -1913,8 +2316,11 @@ pub fn fetch_next_page(
     colors: &[Rgb],
     keywords: &str,
     theme_index: usize,
+    is_current: impl Fn() -> bool,
 ) -> Result<FetchOutcome> {
+    ensure!(is_current(), "Поиск отменён");
     match cursor {
+        SearchCursor::Furbooru { page, mode } => fetch_furbooru(keywords, *page, *mode),
         SearchCursor::Openverse { page } => match fetch_openverse_page(colors, keywords, theme_index, *page) {
             Ok((hits, total, more)) => Ok(FetchOutcome {
                 hits,
@@ -1942,6 +2348,9 @@ pub fn fetch_next_page(
             })
         }
         SearchCursor::WikimediaCategory { category, cont } => {
+            if category == FURRY_GALLERY {
+                return fetch_furry_gallery(keywords, theme_index, Some(cont.clone()), is_current);
+            }
             let (hits, total, next_cont) = fetch_commons_category(category, Some(cont))?;
             Ok(FetchOutcome {
                 hits,
@@ -2042,19 +2451,101 @@ pub fn fetch_pinterest_first(
     })
 }
 
-/// Убирает дубликаты по id и ссылке на источник (при склейке страниц).
+/// Сравниваем две страницы до сортировки. У Pinterest размер страницы не задан,
+/// а резерв «Фурри» уже перебирает несколько страниц категории по словам.
+pub fn gather_candidates(
+    mut page: FetchOutcome,
+    previous: Option<&SearchCursor>,
+    fetch: impl FnOnce(&SearchCursor) -> Result<FetchOutcome>,
+) -> FetchOutcome {
+    let Some(cursor) = page.next.as_ref() else {
+        return page;
+    };
+    if Some(cursor) == previous {
+        page.next = None;
+        return page;
+    }
+    if matches!(cursor, SearchCursor::Pinterest { .. })
+        || matches!(cursor, SearchCursor::WikimediaCategory { category, .. } if category == FURRY_GALLERY)
+    {
+        return page;
+    }
+    match fetch(cursor) {
+        Ok(other) => {
+            if page.provider == COMMONS_PROVIDER {
+                page.total += other.total;
+            } else {
+                page.total = page.total.max(other.total);
+            }
+            page.hits.extend(other.hits);
+            page.next = other
+                .next
+                .filter(|next| next != cursor && Some(next) != previous);
+        }
+        Err(_) => {
+            // Не теряем первую страницу и оставляем курсор для повтора по кнопке.
+            let note = page.note.get_or_insert_default();
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str("Вторая страница недоступна. Повторите через «Показать ещё».");
+        }
+    }
+    page
+}
+
+/// Убирает дубликаты по id и ссылкам (при склейке страниц).
 pub fn dedupe_hits(hits: &mut Vec<SearchHit>) {
     let mut ids = std::collections::HashSet::new();
     let mut urls = std::collections::HashSet::new();
+    let mut images = std::collections::HashSet::new();
     hits.retain(|h| {
         let id_ok = h.id.is_empty() || ids.insert(h.id.clone());
         let url_ok = h.landing_url.is_empty() || urls.insert(h.landing_url.clone());
-        id_ok && url_ok
+        let image_ok = h.image_url.is_empty() || images.insert(h.image_url.clone());
+        id_ok && url_ok && image_ok
     });
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn furbooru_modes_request_different_backgrounds_with_same_safety_filter() {
+        let object = furbooru_query("лиса", ColorMode::Object);
+        let scene = furbooru_query("лиса", ColorMode::Scene);
+        assert!(
+            object.contains("transparent background") && !object.contains("detailed background")
+        );
+        assert!(scene.contains("detailed background"));
+        for query in [object, scene] {
+            assert!(query.starts_with("safe, anthro, "));
+            assert!(query.contains("score.gte:25"));
+            assert!(query.ends_with(", fox"));
+        }
+    }
+
+    #[test]
+    fn furbooru_requires_safe_rating_artist_original_and_catalog_cdn() {
+        let json = r#"{"id":7,"score":63,"mime_type":"image/png",
+            "tags":["safe","anthro","artist:example","oc:test character"],
+            "source_urls":["https://example.com/art/7"],
+            "representations":{"full":"https://furrycdn.org/img/view/7.png",
+              "medium":"https://furrycdn.org/img/7/medium.png"}}"#;
+        let parse = |text: &str| {
+            serde_json::from_str::<FurbooruImage>(text)
+                .unwrap()
+                .into_hit()
+        };
+        let hit = parse(json).unwrap();
+        assert_eq!(hit.author, "example");
+        assert_eq!(hit.landing_url, "https://example.com/art/7");
+        assert!(is_furry_gallery_hit(&hit));
+        assert!(parse(&json.replace("safe", "explicit")).is_none());
+        assert!(parse(&json.replace("artist:example", "uploader")).is_none());
+        assert!(parse(&json.replace("https://example.com", "http://example.com")).is_none());
+        assert!(parse(&json.replace("furrycdn.org", "furrycdn.org.example.com")).is_none());
+    }
 
     fn sample_colors() -> Vec<Rgb> {
         vec![
@@ -2278,6 +2769,71 @@ mod tests {
     }
 
     #[test]
+    fn furry_theme_rejects_generic_anthropomorphism() {
+        let furry = THEMES.iter().position(|t| t.id == "furry").unwrap();
+        for title in [
+            "Anthropomorphic Kazoo Cartoon Character Illustration",
+            "Anthropomorphic Popcorn Bucket Cartoon Character",
+            "Nacre plate with anthropomorphic animals",
+            "Anthropomorphic Bird Figure MET",
+        ] {
+            assert_eq!(theme_match(furry, title, &[], "").0, 0, "{title}");
+        }
+        assert!(theme_match(furry, "Feline fursona reference sheet", &[], "").0 > 0);
+    }
+
+    #[test]
+    fn furry_gallery_accepts_character_sheets_and_matches_local_keywords() {
+        let body = r#"{"query":{"pages":{"42":{"title":"File:AR-angel72-cA.png","imageinfo":[{
+          "mime":"image/png","url":"https://upload.wikimedia.org/file.png",
+          "descriptionurl":"https://commons.wikimedia.org/wiki/File:AR-angel72-cA.png",
+          "extmetadata":{"Categories":{"value":"Anthropomorphic foxes|Art with white background|Furry in art"}}
+        }]}}}}"#;
+        let (mut hits, _) = parse_wikimedia(body).unwrap();
+        let hit = &hits[0];
+        assert!(furry_gallery_matches(hit, &normalize_keywords("лиса")));
+        assert!(!furry_gallery_matches(hit, &normalize_keywords("дракон")));
+        let mut advert = hit.clone();
+        advert.title = "Advert for Malmö University with anthro-animals".to_owned();
+        assert!(!furry_gallery_matches(&advert, ""));
+        let furry = THEMES.iter().position(|t| t.id == "furry").unwrap();
+        assert_eq!(prepare_themed_hits(&mut hits, furry), 1);
+        assert!(is_furry_gallery_hit(&hits[0]));
+    }
+
+    #[test]
+    fn furry_gallery_scoring_ignores_white_paper_but_rejects_mismatched_art() {
+        let target = sample_colors();
+        let mut sheet = image::RgbaImage::from_pixel(400, 300, image::Rgba([255; 4]));
+        for (x, y, p) in sheet.enumerate_pixels_mut() {
+            if (60..150).contains(&y) {
+                let c = target[(x / 134) as usize];
+                *p = image::Rgba([c.r, c.g, c.b, 255]);
+            }
+        }
+        let (matching, _) = analyze_reference(&sheet, &target, ColorMode::Object).unwrap();
+        assert!(matching.match_score >= 95, "{matching:?}");
+        assert!(image_reject_reason(&matching, &target, true).is_none());
+        let only_one_color = assess_image(
+            &image::RgbaImage::from_pixel(400, 300, image::Rgba([230, 40, 40, 255])),
+            &target,
+            &target,
+        );
+        assert_eq!(
+            image_reject_reason(&only_one_color, &target, true),
+            Some("слабое совпадение с палитрой")
+        );
+        for (x, y, p) in sheet.enumerate_pixels_mut() {
+            if (60..150).contains(&y) && x > 10 {
+                *p = image::Rgba([90, 75, 120, 255]);
+            }
+        }
+        let (mismatch, _) = analyze_reference(&sheet, &target, ColorMode::Object).unwrap();
+        assert!(mismatch.match_score < 40, "{mismatch:?}");
+        assert!(image_reject_reason(&mismatch, &target, true).is_some());
+    }
+
+    #[test]
     fn text_filters_reject_memes_icons_pelts_and_allow_character_art() {
         let furry = THEMES.iter().position(|t| t.id == "furry").unwrap();
         for bad in [
@@ -2324,15 +2880,15 @@ mod tests {
         let white = RgbaImage::from_pixel(320, 240, Rgba([250, 250, 250, 255]));
         let qw = assess_image(&white, &target, &palette);
         assert!(qw.white_fraction > 0.9);
-        assert!(image_reject_reason(&qw, &target).is_some());
+        assert!(image_reject_reason(&qw, &target, false).is_some());
 
         let gray = RgbaImage::from_pixel(320, 240, Rgba([128, 128, 128, 255]));
         let qg = assess_image(&gray, &target, &palette);
-        assert!(image_reject_reason(&qg, &target).is_some());
+        assert!(image_reject_reason(&qg, &target, false).is_some());
 
         let tiny = RgbaImage::from_pixel(64, 64, Rgba([230, 40, 40, 255]));
         let qt = assess_image(&tiny, &target, &palette);
-        assert!(image_reject_reason(&qt, &target).is_some());
+        assert!(image_reject_reason(&qt, &target, false).is_some());
 
         let mut colorful = RgbaImage::new(320, 200);
         for (x, _y, p) in colorful.enumerate_pixels_mut() {
@@ -2344,10 +2900,133 @@ mod tests {
             *p = Rgba(c);
         }
         let qc = assess_image(&colorful, &target, &palette);
-        assert!(image_reject_reason(&qc, &target).is_none(), "{qc:?}");
+        assert!(image_reject_reason(&qc, &target, false).is_none(), "{qc:?}");
         assert!(qc.target_coverage > 0.8);
-        let base = score_match(&target, &palette);
-        assert!(quality_adjusted_score(base, &qc, &target) >= 80);
+        assert!(qc.match_score >= 80, "{qc:?}");
+    }
+
+    #[test]
+    fn bright_background_does_not_count_as_the_objects_color() {
+        let target = [Rgb::new(230, 40, 40)];
+        let img = image::RgbaImage::from_fn(400, 300, |x, y| {
+            image::Rgba(if (90..310).contains(&x) && (60..240).contains(&y) {
+                if x < 200 {
+                    [20, 50, 180, 255]
+                } else {
+                    [20, 180, 50, 255]
+                }
+            } else {
+                [230, 40, 40, 255]
+            })
+        });
+        let (scene, _) = analyze_reference(&img, &target, ColorMode::Scene).unwrap();
+        let (object, palette) = analyze_reference(&img, &target, ColorMode::Object).unwrap();
+        assert!(scene.match_score > 75 && image_reject_reason(&scene, &target, false).is_none());
+        assert_eq!(object.match_score, 0);
+        assert!(image_reject_reason(&object, &target, true).is_some());
+        assert!(palette.iter().all(|c| c.r < 50));
+    }
+
+    #[test]
+    fn transparent_pixels_never_contribute_and_one_of_three_colors_is_insufficient() {
+        let target = sample_colors();
+        let mut img = image::RgbaImage::from_fn(360, 300, |x, y| {
+            if (60..300).contains(&x) && (60..240).contains(&y) {
+                let c = target[((x - 60) / 80) as usize];
+                image::Rgba([c.r, c.g, c.b, 255])
+            } else {
+                image::Rgba([255, 0, 255, 0])
+            }
+        });
+        for mode in [ColorMode::Object, ColorMode::Scene] {
+            let (q, palette) = analyze_reference(&img, &target, mode).unwrap();
+            assert_eq!(q.match_score, 100);
+            assert_eq!(palette.len(), 3);
+            assert!(image_reject_reason(&q, &target, false).is_none());
+        }
+        for (x, _, p) in img.enumerate_pixels_mut() {
+            if p[3] != 0 && x > 139 {
+                *p = image::Rgba([24, 24, 24, 255]);
+            }
+        }
+        let (q, _) = analyze_reference(&img, &target, ColorMode::Object).unwrap();
+        assert_eq!(q.matching_colors, 1);
+        assert_eq!(
+            image_reject_reason(&q, &target, true),
+            Some("слабое совпадение с палитрой")
+        );
+    }
+
+    #[test]
+    fn ambiguous_mask_never_falls_back_to_scene_matching() {
+        let target = sample_colors();
+        let stripes = image::RgbaImage::from_fn(360, 300, |x, _| {
+            let c = target[(x / 120) as usize];
+            image::Rgba([c.r, c.g, c.b, 255])
+        });
+        assert_eq!(
+            analyze_reference(&stripes, &target, ColorMode::Scene)
+                .unwrap()
+                .0
+                .match_score,
+            100
+        );
+        let gradient = image::RgbaImage::from_fn(360, 300, |x, y| {
+            let gray = 255 - x.min(359 - x).min(y).min(299 - y) as u8;
+            image::Rgba([gray, gray, gray, 255])
+        });
+        for img in [stripes, gradient, image::RgbaImage::new(360, 300)] {
+            assert_eq!(
+                analyze_reference(&img, &target, ColorMode::Object).unwrap_err(),
+                NO_OBJECT
+            );
+        }
+    }
+
+    #[test]
+    fn batch_uses_two_pages_and_keeps_retry_cursor_on_failure() {
+        let cursor = |page| SearchCursor::Furbooru {
+            page,
+            mode: ColorMode::Object,
+        };
+        let page = |n: usize| FetchOutcome {
+            hits: vec![make_hit(
+                &n.to_string(),
+                &format!("https://example.org/{n}"),
+            )],
+            provider: FURBOORU_PROVIDER.into(),
+            total: 70,
+            note: None,
+            next: Some(cursor(n + 1)),
+        };
+        let result = gather_candidates(page(1), None, |c| {
+            assert_eq!(*c, cursor(2));
+            Ok(page(2))
+        });
+        assert_eq!(result.hits.len(), 2);
+        assert_eq!(result.next, Some(cursor(3)));
+        assert_eq!(result.total, 70);
+        let result = gather_candidates(page(3), Some(&cursor(3)), |_| bail!("timeout"));
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.next, Some(cursor(4)));
+        assert!(result.note.is_some());
+        let stalled = gather_candidates(page(3), Some(&cursor(4)), |_| panic!("repeated cursor"));
+        assert!(stalled.next.is_none());
+    }
+
+    #[test]
+    fn topical_candidates_include_isolated_insects_but_not_just_wings() {
+        let insects = THEMES.iter().position(|t| t.id == "insects").unwrap();
+        assert_eq!(
+            normalize_keywords("жук стрекоза пчела"),
+            "beetle dragonfly bee"
+        );
+        assert!(theme_match(insects, "Butterflies on white background", &[], "").0 > 0);
+        assert_eq!(theme_match(insects, "Bird wings", &[], "").0, 0);
+        assert!(
+            text_reject_reason(insects, "Beetle isolated on white background", &[], "", "")
+                .is_none()
+        );
     }
 
     #[test]
@@ -2447,7 +3126,7 @@ mod audit_tests {
         let img = image::RgbaImage::from_pixel(320, 240, image::Rgba([230, 30, 40, 255]));
         let q = assess_image(&img, &[red], &[red]);
         assert!(q.dominant_share > 0.9);
-        assert!(image_reject_reason(&q, &[red]).is_some());
+        assert!(image_reject_reason(&q, &[red], false).is_some());
     }
 
     #[test]

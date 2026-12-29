@@ -12,7 +12,7 @@ export struct PaletteRow { name: string, colors: [Swatch] }
 
 export struct RefCard {
     idx: int, title: string, author: string, license: string, score: int,
-    theme: string, theme_score: int, thumb: image, palette: [Swatch],
+    theme: string, theme_score: int, thumb: image, palette: [Swatch], source_link: bool,
 }
 
 global Theme {
@@ -128,27 +128,29 @@ component RefCardView inherits Rectangle {
     in property <RefCard> card;
     in property <bool> selected;
     callback clicked();
+    callback open-source();
     background: root.selected ? Theme.selected : Theme.surface;
     border-radius: 12px;
     border-width: root.selected ? 2px : 1px;
     border-color: root.selected ? Theme.accent : rgba(255, 255, 255, 0.07);
     HorizontalLayout {
-        padding: 6px; spacing: 9px;
+        padding: 6px; padding-right: root.card.source_link ? 91px : 6px; spacing: 9px;
         VerticalLayout {
             alignment: center;
             Rectangle {
                 width: 104px; height: 66px; border-radius: 8px;
                 background: #101114;
                 clip: true;
-                Image { width: 100%; height: 100%; source: root.card.thumb; image-fit: cover; }
+                Image { width: 100%; height: 100%; source: root.card.thumb; image-fit: contain; }
             }
         }
         VerticalLayout {
+            min-width: 0px; horizontal-stretch: 1;
             vertical-stretch: 1; alignment: start; spacing: 1px;
             Label { text: root.card.title; font-weight: 600; font-size: 12px; }
             Hint { text: root.card.author; font-size: 10px; }
             Hint {
-                text: root.card.score + "% палитра" + (root.card.theme_score > 0 ? " · тема " + root.card.theme_score + "%" : " · " + root.card.license);
+                text: root.card.score < 0 ? "Объект не выделен" : root.card.score + "% палитра" + (root.card.theme_score > 0 ? " · тема " + root.card.theme_score + "%" : " · " + root.card.license);
                 font-size: 11px; color: Theme.accent;
             }
             Rectangle { vertical-stretch: 1; }
@@ -156,6 +158,11 @@ component RefCardView inherits Rectangle {
         }
     }
     Hit { label: "Открыть референс " + root.card.title; clicked => { root.clicked(); } }
+    if root.card.source_link : Action {
+        x: parent.width - self.width - 6px; y: 6px; width: 79px;
+        label: "Оригинал"; size: 25px; quiet: true;
+        clicked => { root.open-source(); }
+    }
 }
 
 component SearchField inherits Rectangle {
@@ -342,6 +349,7 @@ export component AppWindow inherits Window {
     in property <string> ref-theme;
     in-out property <int> search-theme: 1;
     in-out property <int> search-source: 0;
+    in-out property <bool> object-colors: false;
     in-out property <string> pinterest-token;
     in property <bool> pinterest-has-token;
 
@@ -374,6 +382,7 @@ export component AppWindow inherits Window {
     callback open-pinterest();
     callback set-search-source(int);
     callback set-search-theme(int);
+    callback set-object-colors(bool);
     callback load-more-refs();
     callback cancel-search();
     callback save-pinterest-token();
@@ -425,7 +434,7 @@ export component AppWindow inherits Window {
                             root.status = i == 0 ? "Выберите набор или создайте свой вариант" :
                                 i == 1 ? "Выберите цвет на круге — комплект гармонии подберётся сам. Маркеры можно перетаскивать и выбирать." :
                                 i == 2 ? (root.ready ? "Нажмите на строку цвета, чтобы скопировать HEX" : "Выберите файл или перетащите его в окно") :
-                                (root.search-results.length == 0 ? "Поиск референсов по рабочей палитре: Openverse и Pinterest" : root.search-message);
+                                (root.search-results.length == 0 ? "Поиск референсов по рабочей палитре" : root.search-message);
                         }
                     }
                 }
@@ -933,7 +942,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         height: 34px; spacing: 6px;
                         Heading { text: "Референсы по палитре"; horizontal-stretch: 1; }
-                        Action { label: "Openverse"; size: 32px; selected: root.search-source == 0; clicked => {root.set-search-source(0);} }
+                        Action { label: "Открытый поиск"; size: 32px; selected: root.search-source == 0; clicked => {root.set-search-source(0);} }
                         Action { label: "Pinterest"; size: 32px; selected: root.search-source == 1; clicked => {root.set-search-source(1);} }
                         Action { label: "Pinterest в браузере"; quiet: true; size: 32px; clicked => {root.open-pinterest();} }
                     }
@@ -953,8 +962,18 @@ export component AppWindow inherits Window {
                         Hint {
                             text: root.palette.length == 0 ? "пуста — соберите цвета в «Кругах» или перенесите из «Изображения» кнопкой «В палитру»" :
                                 root.search-source == 1 ? "Pinterest API ищет пины вашего аккаунта · общий поиск — через браузер" :
-                                "Openverse: открытый API, свободные лицензии (CC0, PDM, CC BY, BY-SA)";
+                                root.search-theme == 8 ? "Furbooru · резерв Wikimedia Commons, без аккаунта" :
+                                "Openverse · резерв Wikimedia Commons, без аккаунта";
                             font-size: 11px; horizontal-stretch: 1;
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 29px; spacing: 6px;
+                        Action { label: "Цвета объекта"; size: 29px; selected: root.object-colors; clicked => {root.set-object-colors(true);} }
+                        Action { label: "Цвета сцены"; size: 29px; selected: !root.object-colors; clicked => {root.set-object-colors(false);} }
+                        Hint {
+                            text: root.object-colors ? "Только объекты на прозрачном или простом фоне" : "Весь кадр вместе с фоном";
+                            font-size: 12px; horizontal-stretch: 1; vertical-alignment: center;
                         }
                     }
                     VerticalLayout {
@@ -997,7 +1016,6 @@ export component AppWindow inherits Window {
                             }
                             if !root.pinterest-has-token : Action { label: "Сохранить токен"; primary: true; disabled: root.pinterest-token == ""; clicked => {root.save-pinterest-token();} }
                             if root.pinterest-has-token : Action { label: "Удалить токен"; quiet: true; clicked => {root.clear-pinterest-token();} }
-                            Action { label: "Вставить картинку из буфера"; clicked => {root.paste-ref-from-clipboard();} }
                         }
                         Hint {
                             text: root.pinterest-has-token ? "Токен сохранён · поиск идёт по теме, палитре и ключевым словам" :
@@ -1011,7 +1029,6 @@ export component AppWindow inherits Window {
                             alignment: center; spacing: 10px;
                             Heading { text: "Ищем референсы…"; horizontal-alignment: center; }
                             Hint { text: root.search-progress; font-size: 12px; color: Theme.accent; horizontal-alignment: center; wrap: word-wrap; width: 90%; }
-                            Hint { text: "Обычно 5–15 секунд. Поиск можно отменить кнопкой «Отмена»."; horizontal-alignment: center; wrap: word-wrap; width: 85%; }
                         }
                         if !root.search-loading && root.search-results.length == 0 : VerticalLayout {
                             alignment: center; spacing: 10px;
@@ -1021,20 +1038,33 @@ export component AppWindow inherits Window {
                                 text: "Соберите палитру в «Кругах» или перенесите цвета из «Изображения» кнопкой «В палитру». Выберите тему (животные, персонажи, арты и др.) или «Все», добавьте ключевые слова и нажмите «Найти».";
                                 wrap: word-wrap; width: 85%; horizontal-alignment: center;
                             }
-                            if root.search-message != "" : Hint { text: root.search-message; color: Theme.accent; horizontal-alignment: center; wrap: word-wrap; width: 85%; }
+                            if root.search-message != "" : Hint { text: root.search-loading-more ? root.search-progress : root.search-message; color: Theme.accent; horizontal-alignment: center; wrap: word-wrap; width: 85%; }
                             if root.search-has-more : Action { label: root.search-loading-more ? "Загружаю…" : "Показать ещё"; primary: true; disabled: root.search-loading-more; clicked => {root.load-more-refs();} }
                         }
                         if !root.search-loading && root.search-results.length > 0 : VerticalLayout {
                             spacing: 6px;
-                            ScrollView {
+                            ref-scroll := ScrollView {
                                 vertical-stretch: 1;
                                 width: 100%;
+                                content-width: self.visible-width;
                                 VerticalLayout {
-                                    spacing: 8px; padding-right: 6px;
-                                    for row in root.search-row-count : HorizontalLayout {
-                                        height: 86px; spacing: 8px;
-                                        RefCardView { card: root.search-results[row * 2]; selected: root.search-selected == row * 2; clicked => {root.select-ref(row * 2);} }
-                                        if row * 2 + 1 < root.search-results.length : RefCardView { card: root.search-results[row * 2 + 1]; selected: root.search-selected == row * 2 + 1; clicked => {root.select-ref(row * 2 + 1);} }
+                                    width: ref-scroll.content-width;
+                                    spacing: 8px; padding-right: 14px;
+                                    for row in root.search-row-count : Rectangle {
+                                        height: 86px;
+                                        property <length> card-width: (self.width - 8px) / 2;
+                                        RefCardView {
+                                            x: 0; width: parent.card-width; height: 100%;
+                                            card: root.search-results[row * 2]; selected: root.search-selected == row * 2;
+                                            clicked => {root.select-ref(row * 2);}
+                                            open-source => {root.select-ref(row * 2); root.open-ref-source();}
+                                        }
+                                        if row * 2 + 1 < root.search-results.length : RefCardView {
+                                            x: parent.card-width + 8px; width: parent.card-width; height: 100%;
+                                            card: root.search-results[row * 2 + 1]; selected: root.search-selected == row * 2 + 1;
+                                            clicked => {root.select-ref(row * 2 + 1);}
+                                            open-source => {root.select-ref(row * 2 + 1); root.open-ref-source();}
+                                        }
                                     }
                                 }
                             }
@@ -1057,6 +1087,11 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     width: 330px; spacing: 8px;
                     Heading { text: "Выбранное изображение"; height: 34px; }
+                    Action {
+                        label: "Вставить референс из буфера"; size: 32px;
+                        disabled: root.search-loading || root.search-loading-more;
+                        clicked => {root.paste-ref-from-clipboard();}
+                    }
                     Rectangle {
                         height: 168px; background: Theme.surface; border-radius: 12px; clip: true;
                         if root.search-selected >= 0 : Image { width: 100%; height: 100%; source: root.ref-photo; image-fit: contain; }
@@ -1067,7 +1102,7 @@ export component AppWindow inherits Window {
                         Strip { colors: root.ref-palette; height: 22px; }
                         Label { text: root.ref-title; font-weight: 600; font-size: 14px; }
                         Hint { text: root.ref-author + " · " + root.ref-license + " · " + root.ref-source; font-size: 11px; }
-                        Hint { text: "Совпадение палитры: " + root.ref-score + "%"; color: Theme.accent; font-size: 12px; }
+                        Hint { text: root.ref-score < 0 ? "Объект не выделен · палитра всей сцены" : (root.object-colors ? "Цвета объекта · " : "Цвета сцены · ") + root.ref-score + "% совпадения"; color: Theme.accent; font-size: 12px; }
                         Hint { text: root.ref-reason; font-size: 11px; wrap: word-wrap; }
                         Rectangle { height: 2px; }
                         HorizontalLayout {
