@@ -751,7 +751,7 @@ fn process_search_page(
     search::prepare_themed_hits(&mut hits, theme_index);
     search::dedupe_hits(&mut hits);
     let themed_count = hits.len();
-    let furry_theme = search::is_furry_theme(theme_index);
+    let gallery_theme = search::uses_furbooru(theme_index);
     hits.sort_by_key(|h| std::cmp::Reverse(h.theme_score));
     let jobs = &hits[..hits.len().min(MAX_SEARCH_RESULTS)];
     let total_jobs = jobs.len();
@@ -821,7 +821,7 @@ fn process_search_page(
                     if let Some(reason) = search::image_reject_reason(
                         &q,
                         colors,
-                        furry_theme && search::is_furry_gallery_hit(&hit),
+                        gallery_theme && search::is_furry_gallery_hit(&hit),
                     ) {
                         *rejected_map.lock().unwrap().entry(reason).or_insert(0) += 1;
                         return None;
@@ -876,7 +876,7 @@ fn process_search_page(
         .flatten()
         .collect();
     for r in out.iter_mut() {
-        r.hit.rank_score = if furry_theme && search::is_furry_gallery_hit(&r.hit) {
+        r.hit.rank_score = if gallery_theme && search::is_furry_gallery_hit(&r.hit) {
             r.hit.score
         } else {
             search::combined_rank(r.hit.score, r.hit.theme_score, theme_index)
@@ -1051,7 +1051,10 @@ fn ref_reason(r: &RefResult) -> String {
         return "Не удалось отделить объект от фона. Совпадение не оценивалось.".into();
     }
     if search::is_furry_gallery_hit(&r.hit) {
-        return format!("{} · подбор фурри-иллюстраций по палитре", r.hit.source);
+        return format!(
+            "{} · иллюстрации по теме «{}», подбор по палитре",
+            r.hit.source, r.hit.theme
+        );
     }
     if r.hit.theme_score > 0 {
         let tags = if r.hit.tags.is_empty() {
@@ -2153,11 +2156,14 @@ fn main() -> anyhow::Result<()> {
                 .clamp(0, search::theme_count().saturating_sub(1) as i32)
                 as usize;
             let theme_label = search::theme_by_index(theme_index).label.to_string();
-            let furry_gallery = source == 0 && search::is_furry_theme(theme_index);
+            let gallery_search = source == 0 && search::uses_furbooru(theme_index);
+            let wildlife_search = source == 0 && search::uses_inaturalist(theme_index);
             let source_label = if source == 1 {
                 "Pinterest"
-            } else if furry_gallery {
+            } else if gallery_search {
                 search::FURBOORU_PROVIDER
+            } else if wildlife_search {
+                "iNaturalist"
             } else {
                 "Openverse"
             };
@@ -2166,8 +2172,10 @@ fn main() -> anyhow::Result<()> {
                 let mut rt = runtime.lock().unwrap();
                 rt.stage = if source == 1 {
                     "Поиск в Pinterest API…".to_string()
-                } else if furry_gallery {
-                    "Поиск фурри-иллюстраций в Furbooru…".to_string()
+                } else if gallery_search {
+                    format!("Поиск иллюстраций по теме «{theme_label}» в Furbooru…")
+                } else if wildlife_search {
+                    format!("Поиск фотографий по теме «{theme_label}» в iNaturalist…")
                 } else {
                     "Поиск в Openverse (при дневном лимите — резерв Wikimedia Commons)…"
                         .to_string()
@@ -2279,8 +2287,8 @@ fn main() -> anyhow::Result<()> {
                                 cursor: next.filter(|_| has_more),
                             });
                             if n == 0 {
-                                let msg = if raw_count == 0 && furry_gallery {
-                                    format!("{provider}: в просмотренной части подборки «Фурри» нет референсов по этим словам. Попробуйте сократить запрос или очистите поле.")
+                                let msg = if raw_count == 0 && gallery_search {
+                                    format!("{provider}: по теме «{theme_label}» нет иллюстраций по этим словам. Попробуйте сократить запрос или очистите поле.")
                                 } else if raw_count == 0 {
                                     format!(
                                         "{provider}: по теме «{theme_label}» ничего не найдено. Попробуйте тему «Все», другие ключевые слова или более общий запрос."
@@ -2311,8 +2319,8 @@ fn main() -> anyhow::Result<()> {
                                 }
                                 set_status(&ui, msg);
                             } else {
-                                let mut msg = if furry_gallery {
-                                    format!("{provider}: фурри-иллюстрации по палитре, показано {n}.")
+                                let mut msg = if gallery_search {
+                                    format!("{provider}: иллюстрации по теме «{theme_label}», показано {n}.")
                                 } else {
                                     format!(
                                     "{provider}: тема «{theme_label}», найдено {total}, показано {n}."

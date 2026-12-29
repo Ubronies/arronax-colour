@@ -1,5 +1,6 @@
 //! Поиск референсов и локальное сравнение цветов превью.
 
+mod inaturalist;
 mod subject;
 
 use crate::color::Rgb;
@@ -300,10 +301,7 @@ pub const THEMES: &[ThemePreset] = &[
         id: "dragons",
         label: "Драконы",
         query: "dragon art",
-        terms: &[
-            "dragon", "dragons", "wyvern", "drake", "wyrm", "serpent", "reptile", "fantasy",
-            "creature", "monster",
-        ],
+        terms: &["dragon", "dragons", "wyvern", "wyverns", "wyrm", "wyrms"],
         exclude: LANDSCAPE_EXCLUDE,
     },
     ThemePreset {
@@ -338,7 +336,7 @@ pub const THEMES: &[ThemePreset] = &[
     ThemePreset {
         id: "insects",
         label: "Насекомые",
-        query: "insect art",
+        query: "insect macro photography",
         terms: &[
             "insect",
             "insects",
@@ -352,7 +350,6 @@ pub const THEMES: &[ThemePreset] = &[
             "moths",
             "bee",
             "bees",
-            "spider",
             "mantis",
             "ant",
             "dragonfly",
@@ -369,7 +366,7 @@ pub const THEMES: &[ThemePreset] = &[
     ThemePreset {
         id: "sea",
         label: "Морские",
-        query: "sea creature art",
+        query: "marine wildlife photography",
         terms: &[
             "sea",
             "ocean",
@@ -528,6 +525,11 @@ fn translate_word(word: &str) -> Option<&'static str> {
         "заяц" | "зайцы" => "hare",
         "кролик" | "кролики" => "rabbit",
         "бабочка" | "бабочки" => "butterfly",
+        "медуза" | "медузы" => "jellyfish",
+        "акула" | "акулы" => "shark",
+        "рыба" | "рыбы" => "fish",
+        "осьминог" | "осьминоги" => "octopus",
+        "коралл" | "кораллы" => "coral",
         "морской" | "морские" | "морская" | "океан" | "океана" | "подводный" | "подводные" => {
             "sea"
         }
@@ -756,6 +758,83 @@ pub fn is_furry_theme(theme_index: usize) -> bool {
     theme_by_index(theme_index).id == "furry"
 }
 
+pub fn uses_furbooru(theme_index: usize) -> bool {
+    matches!(theme_by_index(theme_index).id, "furry" | "dragons")
+}
+
+pub fn uses_inaturalist(theme_index: usize) -> bool {
+    matches!(theme_by_index(theme_index).id, "insects" | "sea")
+}
+
+fn dragon_illustration(hit: &SearchHit) -> bool {
+    let text = format!("{} {}", hit.title, hit.tags.join(" ")).to_lowercase();
+    let words: Vec<_> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if [
+        "badge",
+        "badges",
+        "patch",
+        "patches",
+        "insignia",
+        "emblem",
+        "heraldry",
+        "coin",
+        "coins",
+        "origami",
+        "papercraft",
+        "miniature",
+        "sculpture",
+        "statue",
+        "graffiti",
+        "mural",
+        "aircraft",
+        "airplane",
+        "aircrafts",
+        "photograph",
+        "photography",
+        "photo",
+        "fursuit",
+        "costume",
+        "cosplay",
+        "plush",
+        "manuscript",
+        "museum",
+        "embroidered",
+    ]
+    .iter()
+    .any(|term| words.contains(term))
+        || ["paper made", "paper craft", "festa major", "on the wall"]
+            .iter()
+            .any(|term| text.contains(term))
+    {
+        return false;
+    }
+    if hit.source == FURBOORU_PROVIDER {
+        return hit.tags.iter().any(|tag| tag == "dragon");
+    }
+    let subject = ["dragon", "dragons", "wyvern", "wyverns", "wyrm", "wyrms"];
+    let illustration = [
+        "illustration",
+        "illustrations",
+        "drawing",
+        "drawings",
+        "concept art",
+        "digital art",
+        "digital painting",
+        "character design",
+    ];
+    subject.iter().any(|term| words.contains(term))
+        && illustration.iter().any(|term| {
+            if term.contains(' ') {
+                text.contains(term)
+            } else {
+                words.contains(term)
+            }
+        })
+}
+
 pub fn is_furry_gallery_hit(hit: &SearchHit) -> bool {
     hit.source == FURBOORU_PROVIDER
         || (hit.source == COMMONS_PROVIDER && hit.tags.iter().any(|tag| tag == FURRY_GALLERY))
@@ -805,6 +884,44 @@ pub fn prepare_themed_hits(hits: &mut Vec<SearchHit>, theme_index: usize) -> usi
     let mut matched = 0;
     for hit in hits.iter_mut() {
         hit.theme = theme.label.to_string();
+        if uses_inaturalist(theme_index) {
+            if hit.source == inaturalist::PROVIDER {
+                hit.theme_score = 100;
+                matched += 1;
+                continue;
+            }
+            let metadata = format!("{} {}", hit.title, hit.tags.join(" ")).to_lowercase();
+            let has_word = |word| {
+                metadata
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|part| part == word)
+            };
+            let excluded = [
+                "illustration",
+                "drawing",
+                "art",
+                "graffiti",
+                "inflatable",
+                "balloon",
+                "toy",
+                "sculpture",
+                "costume",
+            ];
+            if !["photo", "photography", "macrophotography", "photograph"]
+                .into_iter()
+                .any(has_word)
+                || excluded.into_iter().any(has_word)
+            {
+                hit.theme = "Отсеяно: не подтверждён снимок живой природы".into();
+                hit.theme_score = 0;
+                continue;
+            }
+        }
+        if theme.id == "dragons" && !dragon_illustration(hit) {
+            hit.theme = "Отсеяно: не подтверждена иллюстрация дракона".into();
+            hit.theme_score = 0;
+            continue;
+        }
         if let Some(reason) =
             text_reject_reason(theme_index, &hit.title, &hit.tags, &hit.author, &hit.source)
         {
@@ -818,7 +935,7 @@ pub fn prepare_themed_hits(hits: &mut Vec<SearchHit>, theme_index: usize) -> usi
             matched += 1;
             continue;
         }
-        if is_furry_theme(theme_index) && is_furry_gallery_hit(hit) {
+        if uses_furbooru(theme_index) && is_furry_gallery_hit(hit) {
             hit.theme_score = 100;
             matched += 1;
             continue;
@@ -1545,6 +1662,7 @@ const COMMONS_API: &str = "https://commons.wikimedia.org/w/api.php";
 pub enum SearchCursor {
     Openverse { page: usize },
     Furbooru { page: usize, mode: ColorMode },
+    Inaturalist { page: usize },
     WikimediaSearch { query: String, offset: usize },
     WikimediaCategory { category: String, cont: String },
     Pinterest { bookmark: String },
@@ -1673,7 +1791,7 @@ struct FurbooruImage {
 }
 
 impl FurbooruImage {
-    fn into_hit(self) -> Option<SearchHit> {
+    fn into_hit(self, subject: &str) -> Option<SearchHit> {
         let tags = self.tags;
         if self.hidden_from_users
             || self.score < 25
@@ -1682,7 +1800,7 @@ impl FurbooruImage {
                 "image/jpeg" | "image/png" | "image/webp"
             )
             || !tags.iter().any(|tag| tag == "safe")
-            || !tags.iter().any(|tag| tag == "anthro")
+            || !tags.iter().any(|tag| tag == subject)
             || tags.iter().any(|tag| {
                 matches!(
                     tag.as_str(),
@@ -1735,13 +1853,13 @@ impl FurbooruImage {
     }
 }
 
-fn furbooru_query(keywords: &str, mode: ColorMode) -> String {
+fn furbooru_query(keywords: &str, mode: ColorMode, subject: &str) -> String {
     let style = match mode {
         ColorMode::Scene => "digital painting OR detailed background",
         ColorMode::Object => "simple background OR transparent background OR white background",
     };
     let mut query = format!(
-        "safe, anthro, ({style}), score.gte:25, -nudity, -sexualized, -sketch, -ai generated"
+        "safe, {subject}, ({style}), score.gte:25, -nudity, -sexualized, -sketch, -ai generated"
     );
     for word in normalize_keywords(keywords)
         .split(|c: char| !c.is_alphanumeric())
@@ -1754,9 +1872,19 @@ fn furbooru_query(keywords: &str, mode: ColorMode) -> String {
     query
 }
 
-fn fetch_furbooru(keywords: &str, page: usize, mode: ColorMode) -> Result<FetchOutcome> {
+fn fetch_furbooru(
+    keywords: &str,
+    page: usize,
+    mode: ColorMode,
+    theme_index: usize,
+) -> Result<FetchOutcome> {
     const PAGE_SIZE: usize = 24;
-    let query = furbooru_query(keywords, mode);
+    let subject = if is_furry_theme(theme_index) {
+        "anthro"
+    } else {
+        "dragon"
+    };
+    let query = furbooru_query(keywords, mode, subject);
     let url = format!("https://furbooru.org/api/v1/json/search/images?q={}&per_page={PAGE_SIZE}&page={page}&sf=wilson_score&sd=desc", encode_query(&query));
     let body = furbooru_bytes(&url, MAX_RESPONSE, 8)?;
     let result: FurbooruPage =
@@ -1766,7 +1894,7 @@ fn fetch_furbooru(keywords: &str, page: usize, mode: ColorMode) -> Result<FetchO
         hits: result
             .images
             .into_iter()
-            .filter_map(FurbooruImage::into_hit)
+            .filter_map(|image| image.into_hit(subject))
             .collect(),
         total: result.total,
         provider: FURBOORU_PROVIDER.to_owned(),
@@ -2100,9 +2228,7 @@ fn commons_category_for(theme_id: &str) -> Option<&'static str> {
         "birds" => "Birds_in_art",
         "cats" => "Cats_in_art",
         "dogs" => "Dogs_in_art",
-        "dragons" => "Dragons_in_art",
-        "insects" => "Insects_in_art",
-        "sea" => "Marine_animals_in_art",
+        "dragons" => "Drawings_of_dragons",
         "nature" => "Botanical_illustrations",
         _ => return None,
     })
@@ -2200,7 +2326,7 @@ fn fetch_wikimedia_first(
             "birds" => "bird",
             "cats" => "cat",
             "dogs" => "dog",
-            "dragons" => "dragon",
+            "dragons" => "dragon illustration",
             "insects" => "insect",
             "sea" => "sea life",
             "nature" => "botanical",
@@ -2272,14 +2398,21 @@ pub fn fetch_first_page(
     is_current: impl Fn() -> bool,
 ) -> Result<FetchOutcome> {
     ensure!(is_current(), "Поиск отменён");
-    if is_furry_theme(theme_index) {
-        let note = match fetch_furbooru(keywords, 1, mode) {
+    if uses_inaturalist(theme_index) {
+        return inaturalist::fetch(keywords, 1, theme_by_index(theme_index).id == "sea");
+    }
+    if uses_furbooru(theme_index) {
+        let note = match fetch_furbooru(keywords, 1, mode, theme_index) {
             Ok(page) if !page.hits.is_empty() || page.next.is_some() => return Ok(page),
             Ok(_) => "В Furbooru ничего не найдено. Проверили резерв Wikimedia Commons.",
             Err(_) => "Furbooru недоступен. Проверили резерв Wikimedia Commons.",
         };
-        let mut reserve =
-            fetch_furry_gallery(keywords, theme_index, None, is_current).with_context(|| note)?;
+        let mut reserve = if is_furry_theme(theme_index) {
+            fetch_furry_gallery(keywords, theme_index, None, is_current)
+        } else {
+            fetch_wikimedia_first(colors, keywords, theme_index, is_current)
+        }
+        .with_context(|| note)?;
         reserve.note = Some(note.to_owned());
         return Ok(reserve);
     }
@@ -2320,7 +2453,8 @@ pub fn fetch_next_page(
 ) -> Result<FetchOutcome> {
     ensure!(is_current(), "Поиск отменён");
     match cursor {
-        SearchCursor::Furbooru { page, mode } => fetch_furbooru(keywords, *page, *mode),
+        SearchCursor::Inaturalist { page } => inaturalist::fetch(keywords, *page, theme_by_index(theme_index).id == "sea"),
+        SearchCursor::Furbooru { page, mode } => fetch_furbooru(keywords, *page, *mode, theme_index),
         SearchCursor::Openverse { page } => match fetch_openverse_page(colors, keywords, theme_index, *page) {
             Ok((hits, total, more)) => Ok(FetchOutcome {
                 hits,
@@ -2465,8 +2599,10 @@ pub fn gather_candidates(
         page.next = None;
         return page;
     }
-    if matches!(cursor, SearchCursor::Pinterest { .. })
-        || matches!(cursor, SearchCursor::WikimediaCategory { category, .. } if category == FURRY_GALLERY)
+    if matches!(
+        cursor,
+        SearchCursor::Pinterest { .. } | SearchCursor::Inaturalist { .. }
+    ) || matches!(cursor, SearchCursor::WikimediaCategory { category, .. } if category == FURRY_GALLERY)
     {
         return page;
     }
@@ -2512,8 +2648,8 @@ mod tests {
 
     #[test]
     fn furbooru_modes_request_different_backgrounds_with_same_safety_filter() {
-        let object = furbooru_query("лиса", ColorMode::Object);
-        let scene = furbooru_query("лиса", ColorMode::Scene);
+        let object = furbooru_query("лиса", ColorMode::Object, "anthro");
+        let scene = furbooru_query("лиса", ColorMode::Scene, "anthro");
         assert!(
             object.contains("transparent background") && !object.contains("detailed background")
         );
@@ -2535,7 +2671,7 @@ mod tests {
         let parse = |text: &str| {
             serde_json::from_str::<FurbooruImage>(text)
                 .unwrap()
-                .into_hit()
+                .into_hit("anthro")
         };
         let hit = parse(json).unwrap();
         assert_eq!(hit.author, "example");
@@ -3079,6 +3215,50 @@ mod tests {
             theme_score: 0,
             rank_score: 0,
         }
+    }
+
+    #[test]
+    fn wildlife_themes_reject_decorations_and_art() {
+        for (theme, title) in [
+            ("insects", "Photograph of butterfly graffiti"),
+            ("insects", "Butterfly book illustration"),
+            ("sea", "Photo of a fish balloon"),
+            ("sea", "Marine animals in art"),
+        ] {
+            let index = THEMES.iter().position(|preset| preset.id == theme).unwrap();
+            let mut hits = vec![make_hit(title, "")];
+            assert_eq!(prepare_themed_hits(&mut hits, index), 0, "{title}");
+        }
+    }
+
+    #[test]
+    fn dragon_search_filters_artifacts_even_with_dragon_tags() {
+        let dragons = THEMES
+            .iter()
+            .position(|theme| theme.id == "dragons")
+            .unwrap();
+        for title in [
+            "012 CASA C-295 PAF VBY",
+            "Dragon badge",
+            "Dragon in a paper made miniature",
+            "A dragon on the wall",
+            "1 Warn, Korea, 1888, sample coin",
+            "Uniform insignia patch",
+            "252 Festa Major de Gràcia",
+        ] {
+            let mut hit = make_hit(title, "");
+            hit.source = COMMONS_PROVIDER.into();
+            let tag = if title.starts_with("012 CASA") {
+                "aircraft"
+            } else {
+                "digital drawing"
+            };
+            hit.tags = vec!["dragon".into(), "fantasy".into(), tag.into()];
+            assert_eq!(prepare_themed_hits(&mut vec![hit], dragons), 0, "{title}");
+        }
+        let art = make_hit("Wyvern concept illustration", "");
+        assert_eq!(prepare_themed_hits(&mut vec![art], dragons), 1);
+        assert!(furbooru_query("", ColorMode::Scene, "dragon").starts_with("safe, dragon,"));
     }
 
     #[test]

@@ -962,7 +962,8 @@ export component AppWindow inherits Window {
                         Hint {
                             text: root.palette.length == 0 ? "пуста — соберите цвета в «Кругах» или перенесите из «Изображения» кнопкой «В палитру»" :
                                 root.search-source == 1 ? "Pinterest API ищет пины вашего аккаунта · общий поиск — через браузер" :
-                                root.search-theme == 8 ? "Furbooru · резерв Wikimedia Commons, без аккаунта" :
+                                (root.search-theme == 7 || root.search-theme == 8) ? "Furbooru · резерв Wikimedia Commons, без аккаунта" :
+                                (root.search-theme == 9 || root.search-theme == 10) ? "iNaturalist · фото наблюдений, без аккаунта" :
                                 "Openverse · резерв Wikimedia Commons, без аккаунта";
                             font-size: 11px; horizontal-stretch: 1;
                         }
