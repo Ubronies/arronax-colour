@@ -1,37 +1,37 @@
 # Arronax Colour
 
-Arronax Colour 0.15.0 — приложение для Windows на Rust и Slint с иконкой, установщиком для текущего пользователя, автообновлением через установщик, миграцией старых переносимых копий, вставкой картинок `Ctrl+V` из любого режима, перетаскиванием изображений из Проводника и браузеров и поиском референсов по палитре: Openverse (без ключей) и Pinterest (официальный API с локально хранимым OAuth-токеном; без токена — открытие Pinterest в браузере и вставка картинки из буфера как референса). Версия 0.11.0 читает буфер и drag-and-drop во всех основных форматах: PNG/JPEG/WebP/GIF/BMP, CF_HDROP, FileGroupDescriptorW+FileContents, TYMED_ISTREAM, HTML Format/URL/text/data-URI; извлечение 3–8 цветов точное и монотонное; кнопки «Кругов»: «Добавить этот цвет», «Заменить палитру комплектом», «Дополнить палитру». В 0.9.0 убраны PowerShell-скрипты из миграции, удаления и автообновления. В нём можно выбрать или сгенерировать набор, собрать палитру на круге, извлечь цвета из изображения, добавить палитру в избранное и экспортировать её в JSON. Инструкция и снимки всех трёх режимов есть в [README](README.md).
+Arronax Colour 0.16.0 — приложение для Windows на Rust и Slint: наборы и генератор, цветовой круг и гармонии, извлечение 3–8 цветов из изображений, избранное и экспорт JSON, поиск референсов по палитре (Openverse с резервом Wikimedia Commons, Pinterest API/браузер), вставка `Ctrl+V` и drag-and-drop из Проводника и браузеров, установщик для текущего пользователя и автообновление. Подробная инструкция — в [README](README.md), состояние и решения — в [НАЧНИ-ЗДЕСЬ.md](НАЧНИ-ЗДЕСЬ.md).
 
 ## Исходники и данные
 
-Корень проекта на NAS — `Z:\Arronax\projects\standalone\ArronaxColour`. [Репозиторий](https://github.com/Ubronies/arronax-colour) публичный. Основная ветка — `main`.
+[Репозиторий](https://github.com/Ubronies/arronax-colour) публичный. Основная ветка — `main`. Рабочая копия может находиться на сетевом диске; пути конкретного компьютера в документации не публикуются.
 
 | Файл | Назначение |
 | --- | --- |
-| [ui/main.slint](ui/main.slint) | Навигация, галерея и «Избранное», редактор с маркерами гармонии и связями на круге, просмотр изображения, адаптивная сетка гармоний и строка статуса |
-| [src/main.rs](src/main.rs) | Обработчики, Adobe-подобный подбор комплекта, модель палитр, избранное без дублей, отрисовка круга 1024 px, буфер обмена (arboard), Ctrl+V из любого режима, обработка drop и загрузка по URL, диалоги, экспорт JSON, миграция переносимой копии и `--uninstall` на нативных Win32 API (COM-ярлыки, реестр, SHChangeNotify) без PowerShell |
-| [src/drop_target.rs](src/drop_target.rs) | Собственный OLE IDropTarget (windows 0.62) и чтение буфера через `OleGetClipboard`: CF_HDROP, PNG, CF_DIB/CF_DIBV5, HTML Format, URL, text/uri-list; заменяет cf_HDROP-обработчик winit и передаёт события в UI через канал |
-| [src/dropdata.rs](src/dropdata.rs) | Чистый разбор drop и буфера (`resolve_drop`, `resolve_clipboard`): HTML `<img src>`, относительные URL, data-URI base64, конвертация CF_DIB→BMP, `file://`-пути; тесты |
-| [src/color.rs](src/color.rs) | HEX, RGB, HSV, HSL, переход в OKLab и шесть гармоний (включая квадрат и прямоугольник) |
-| [src/generator.rs](src/generator.rs) | Пять тем, выбор тонов и светлоты, закрепление цветов |
-| [src/extract.rs](src/extract.rs) | Выборка пикселей, базовые до 8 цветовых групп (k-means++), взвешенное слияние до запрошенного N и расчёт долей |
-| [src/search.rs](src/search.rs) | Поиск референсов окраса: 12 тем, перевод русских ключевых слов, ранжирование 65% палитра OKLab + 35% тема, совпавшие теги; текстовый фильтр мемов/иконок/шкур/текстур и контентная оценка (белый фон, насыщенность, покрытие палитры, размер); пагинация Openverse page / Wikimedia gsroffset+gcmcontinue / Pinterest bookmark; Openverse с резервом Wikimedia Commons (категория сначала, затем до 2 поисков); Pinterest API v5 с локальным токеном; тесты |
-| [src/palette.rs](src/palette.rs) | 16 пресетов, чтение и атомарная запись библиотеки |
-| [src/update.rs](src/update.rs) | Проверка GitHub Releases, выбор установщика `ArronaxColour-Setup-*.exe` и прямой запуск с `/VERYSILENT /CLOSEAPPLICATIONS /AUTORESTART=1` (без PowerShell), fallback — запуск скачанного EXE из временной папки; пути установки в `%LOCALAPPDATA%\Programs\ArronaxColour` |
-| [build.rs](build.rs) | Сборка Slint, иконка EXE и VERSIONINFO (версия, компания Rusty Inc) |
-| [assets/arronax-colour.ico](assets/arronax-colour.ico), [assets/app-icon.png](assets/app-icon.png), [tools/make-icon.ps1](tools/make-icon.ps1) | Многоразмерная иконка 16–256 px, PNG для окна и генератор |
-| [installer/arronax-colour.iss](installer/arronax-colour.iss) | Inno Setup: установка без админских прав в `%LOCALAPPDATA%\Programs\ArronaxColour`, ярлыки в «Пуск» → `Rusty Inc`, удаление и запись в «Программы и компоненты» |
+| [ui/main.slint](ui/main.slint) | Навигация, «Наборы» и «Избранное», цветовой круг, просмотр изображения, поиск и карточки референсов, статус |
+| [src/main.rs](src/main.rs) | Обработчики, генерация комплектов, извлечение цветов, буфер и drop, экспорт, безопасное сохранение/копирование, установка и удаление |
+| [src/drop_target.rs](src/drop_target.rs) | OLE `IDropTarget` и чтение буфера (`OleGetClipboard`): CF_HDROP, PNG, CF_DIBV5/CF_DIB, HTML/URL, виртуальные файлы |
+| [src/dropdata.rs](src/dropdata.rs) | Разбор форматов, HTML `<img src>`, URL, data-URI, CF_DIB→BMP, безопасный разбор `file://` |
+| [src/color.rs](src/color.rs) | HEX/RGB/HSV/HSL, OKLab и шесть гармоний |
+| [src/generator.rs](src/generator.rs) | Пять настроений, закрепление цветов и воспроизводимая генерация |
+| [src/extract.rs](src/extract.rs) | Выборка пикселей (с добором разреженных деталей), до 8 базовых групп, доли и монотонность N |
+| [src/search.rs](src/search.rs) | 12 тем, перевод ключевых слов, тематическое ранжирование, фильтры качества, лицензии, пагинация Openverse/Wikimedia/Pinterest, API Pinterest |
+| [src/palette.rs](src/palette.rs) | 16 пресетов, канонизация HEX, межпроцессная блокировка и атомарная запись библиотеки |
+| [src/update.rs](src/update.rs) | Проверка GitHub Releases, сверка SHA-256/размера установщика, подтверждение запуска, owned-метка и безопасная очистка только файлов приложения |
+| [build.rs](build.rs) | Сборка Slint, иконка EXE и VERSIONINFO |
+| [assets/](assets/), [tools/make-icon.ps1](tools/make-icon.ps1) | Иконка 16–256 px и её генератор |
+| [installer/arronax-colour.iss](installer/arronax-colour.iss) | Inno Setup: установка для текущего пользователя, ярлыки, удаление, ARP |
+| [notes/audit-codex-2026-12-29.md](notes/audit-codex-2026-12-29.md) | Независимый аудит 0.15.0 и исходный список находок |
 
-Библиотека находится в `%APPDATA%\ArronaxColour\palettes.json`. Для проверки записи и удаления задавайте отдельный `APPDATA` только для тестового процесса. В приложении нет токена GitHub.
+Библиотека избранного — `%APPDATA%\ArronaxColour\palettes.json`; токен Pinterest (если введён) — `%APPDATA%\ArronaxColour\pinterest-token.txt` в открытом виде, маскируется при вводе и не пишется в логи. Секретов в репозитории нет.
 
 ## Сборка и проверка
 
-Запуск из исходников — `cargo run --release`. Выполните `cargo test`, `cargo clippy --all-targets --locked -- -D warnings` и `cargo build --release`. Версию берём из [Cargo.toml](Cargo.toml). Для проверки окна используйте локальный EXE и одного исполнителя с `cua-driver`. Сценарии и результаты приведены в [НАЧНИ-ЗДЕСЬ.md](НАЧНИ-ЗДЕСЬ.md).
+```powershell
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo fmt --check
+cargo build --release --locked
+```
 
-Пакеты для Windows лежат в `publish/` вне Git. Обновление ищет в последнем стабильном релизе файл с точным именем `arronax-colour.exe`. Публикация требует поручения владельца. Не меняйте чужие проекты, настройки T3, провайдеров и MCP.
-
-
-
-
-
-
+Версия задаётся в `Cargo.toml` и `installer/arronax-colour.iss`; перед упаковкой проверьте, что `publish/release/arronax-colour.exe` соответствует новой версии (см. `tools/verify-package.ps1`). Пакеты лежат в `publish/` вне Git. Публикация и установка на чужие ПК требуют поручения владельца. Не меняйте чужие проекты, настройки T3, провайдеров и MCP.

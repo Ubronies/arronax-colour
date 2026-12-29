@@ -1,6 +1,6 @@
 # Arronax Colour Privacy Policy
 
-**Effective date: December 28, 2026**
+**Effective date: December 29, 2026**
 
 This policy describes how the free Windows desktop application **Arronax Colour** ("the app") handles data. The app is distributed through the public repository [Ubronies/arronax-colour](https://github.com/Ubronies/arronax-colour). [Русская версия](PRIVACY.md).
 
@@ -9,7 +9,7 @@ This policy describes how the free Windows desktop application **Arronax Colour*
 - The app is **local**: no account, sign-up, or login is required.
 - The app contains **no telemetry, analytics, advertising, tracking, or cloud sync**, and does not covertly collect information about you.
 - Your palettes, images, and settings are **not uploaded** to the developer or third parties. Images and clipboard contents are processed locally on your computer.
-- The app accesses the network only for actions you initiate: checking for updates, searching reference images, downloading images by URL, and opening links in your browser. See details below.
+- The app accesses the network for an automatic GitHub update check 3 seconds after launch (also available manually), and for actions you initiate: searching reference images, downloading images by URL, and opening links in your browser. Automatic update checks cannot yet be disabled in the UI; do not run the app if you do not want such requests. See details below.
 - Data is not sold or shared for advertising or marketing.
 
 ## 1. Data stored on your computer
@@ -19,7 +19,7 @@ The app creates no accounts and stores only local files on your PC:
 | Item | Location | Purpose |
 |---|---|---|
 | Favorite palettes | `%APPDATA%\ArronaxColour\palettes.json` | Palettes and sets you saved |
-| Pinterest token (optional) | `%APPDATA%\ArronaxColour\pinterest-token.txt` | Token you entered for the official Pinterest API; stored locally in plain text and sent only to `api.pinterest.com` in the `Authorization` header |
+| Pinterest token (optional) | `%APPDATA%\ArronaxColour\pinterest-token.txt` | Token you entered for the official Pinterest API; stored locally in plain text (unencrypted), masked while typing, and sent only to `api.pinterest.com` in the `Authorization` header. It is not deleted automatically when the app is uninstalled — use "Delete token" or remove the file manually |
 | Clipboard diagnostic log | `%LOCALAPPDATA%\ArronaxColour\clipboard.log` | Error text when pasting from the clipboard fails (e.g. formats or names of non-image files found); image contents are not written there |
 | Migration/install log | `%LOCALAPPDATA%\ArronaxColour\migration.log` | Error text if automatic migration/installation fails |
 | Application files | `%LOCALAPPDATA%\Programs\ArronaxColour\` | Installed program, shortcuts, uninstaller |
@@ -35,19 +35,19 @@ The app reads the clipboard only when you act: pressing `Ctrl+V`, dragging and d
 
 ## 3. Network requests
 
-The app does not run in the background and contacts the network only as part of your actions:
+The app does not run in the background; network requests happen during the automatic update check after launch and as part of your actions:
 
-1. **Updates (GitHub):** when checking for updates or installing a new version, the app requests the GitHub API (`api.github.com`) and downloads the installer/release from `github.com` and `release-assets.githubusercontent.com`. Standard HTTP request data (IP address, headers, app version) is sent; no GitHub account is required.
-2. **Openverse reference search:** when searching by palette, the app sends a query with color words and any keywords you entered to the Openverse API (`api.openverse.org`), then downloads thumbnails and original images from URLs in the response (including source CDNs). These are standard HTTP requests; no account is needed.
+1. **Updates (GitHub):** automatically 3 seconds after launch, and when you manually check for or install a new version, the app requests the GitHub API (`api.github.com`) and downloads the installer from `github.com` (redirects to `objects.githubusercontent.com`/`release-assets.githubusercontent.com`). Standard HTTP request data (IP address, headers, User-Agent with app version) is sent; no GitHub account is required. The automatic check cannot be disabled in the UI.
+2. **Openverse reference search and Wikimedia Commons fallback:** when searching by palette, the app sends a query with color words and any keywords you entered to the Openverse API (`api.openverse.org`); when the limit is reached or the result is empty, it sends them to the Wikimedia Commons API (`commons.wikimedia.org`), then downloads thumbnails and original images from URLs in the response (including source CDNs and `upload.wikimedia.org`). Keywords may be sent to Wikimedia Commons. These are standard HTTP requests; no account is needed.
 3. **Pinterest API v5:** only if you saved a Pinterest token and clicked "Search Pinterest", the app sends a search request and `Authorization: Bearer …` header to `api.pinterest.com`, then downloads thumbnails/originals from Pinterest CDNs. No Pinterest API requests are made without a saved token.
-4. **Image downloads by URL:** if you paste, drop, or open an image URL (including one copied from a browser), the app downloads the file from that site. The server receives standard HTTP request data.
+4. **Image downloads by URL:** if you paste, drop, or open an image URL (including one copied from a browser), the app downloads the file from that site. The server receives standard HTTP request data, including the full URL (possibly with query parameters). Local `file://` paths from HTML/text are not opened automatically.
 5. **Opening external links:** "Open source", "Pinterest in browser", and release links open in your default browser. Further interaction with a site is governed by that site's policy and your browser settings.
 
 The app does not use your browser cookies, does not bypass CAPTCHAs or authorization, and does not scrape restricted pages.
 
 ## 4. Sharing with third parties
 
-The developer does not receive, store, or sell your palettes, images, tokens, or usage history. Data is shared only with the relevant third-party services to the extent of the HTTP requests described above (GitHub, Openverse and image sources, Pinterest, sites you open). These services are independent of Arronax Colour and handle data under their own privacy policies and terms.
+The developer does not receive, store, or sell your palettes, images, tokens, or usage history. Data is shared only with the relevant third-party services to the extent of the HTTP requests described above (GitHub, Openverse, Wikimedia Commons and image sources, Pinterest, sites you open). These services are independent of Arronax Colour and handle data under their own privacy policies and terms.
 
 The app is not intended for children and does not deliberately collect personal data.
 
@@ -59,7 +59,7 @@ The app is not intended for children and does not deliberately collect personal 
 
 ## 6. Third-party services and limitation of liability
 
-The app is provided "as is". GitHub, Openverse, Pinterest, image source sites, and your browser are independent third-party services; the developer does not control their availability, content, or policies and is not responsible for their actions or for data you provide to them through their services. When using images from external sources, observe the licenses and copyrights shown on the source site.
+The app is provided "as is". GitHub, Openverse, Wikimedia Commons, Pinterest, image source sites, and your browser are independent third-party services; the developer does not control their availability, content, or policies and is not responsible for their actions or for data you provide to them through their services. When using images from external sources, observe the licenses and copyrights shown on the source site.
 
 ## 7. Changes
 

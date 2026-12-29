@@ -22,9 +22,9 @@ use slint::winit_030::{
     EventResult, WinitWindowAccessor,
 };
 use slint::{Image, Model, ModelRc, SharedPixelBuffer, VecModel};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -173,23 +173,82 @@ fn set_status(ui: &AppWindow, text: impl Into<slint::SharedString>) {
     ui.set_status(text.into());
 }
 
+static COPY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn next_copy_generation() -> u64 {
+    COPY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 fn copy_text(text: &str) -> anyhow::Result<()> {
-    let mut cmd = std::process::Command::new("clip.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
-    let result = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Нет потока ввода"))?
-        .write_all(text.as_bytes());
-    let status = child.wait()?;
-    result?;
-    anyhow::ensure!(status.success(), "код выхода {status}");
-    Ok(())
+    let mut board = arboard::Clipboard::new().context("буфер обмена недоступен")?;
+    board
+        .set_text(text)
+        .context("Не удалось записать текст в буфер обмена")
+}
+
+/// Декодирование изображения с ограничением памяти/размера (В11).
+fn decode_image_limited(
+    bytes: &[u8],
+    error_context: &'static str,
+) -> anyhow::Result<image::DynamicImage> {
+    anyhow::ensure!(
+        bytes.len() <= 64 * 1024 * 1024,
+        "Файл изображения слишком большой (лимит 64 МБ)"
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12000);
+    limits.max_image_height = Some(12000);
+    limits.max_alloc = Some(384 * 1024 * 1024);
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    let mut reader = reader
+        .with_guessed_format()
+        .map_err(|e| anyhow::anyhow!("{error_context}: {e}"))?;
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| anyhow::anyhow!("{error_context}: {e}"))
+}
+
+/// Сохраняет изображение в формате, соответствующем расширению (при необходимости
+/// конвертирует), проверяя декодируемость, и атомарно заменяет файл (В12).
+fn save_image_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let img = decode_image_limited(bytes, "Не удалось распознать изображение")?;
+    let source_format = image::guess_format(bytes)?;
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| "jpg".into());
+    let target_format = match ext.as_str() {
+        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        "png" => image::ImageFormat::Png,
+        "webp" => image::ImageFormat::WebP,
+        "bmp" => image::ImageFormat::Bmp,
+        "gif" => image::ImageFormat::Gif,
+        _ => anyhow::bail!("Формат .{ext} не поддерживается — выберите PNG, JPEG, WebP или BMP"),
+    };
+    let same_format = source_format == target_format
+        || (matches!(source_format, image::ImageFormat::Jpeg)
+            && matches!(target_format, image::ImageFormat::Jpeg));
+    let to_write: Vec<u8> = if same_format {
+        bytes.to_vec()
+    } else if target_format == image::ImageFormat::Jpeg {
+        let mut out = Vec::new();
+        let rgb = img.to_rgb8();
+        let (w, h) = rgb.dimensions();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+            .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .context("Не удалось преобразовать изображение в JPEG")?;
+        out
+    } else if target_format == image::ImageFormat::Gif {
+        anyhow::bail!("Сохранение в GIF не поддерживается — выберите PNG или JPEG");
+    } else {
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), target_format)
+            .context("Не удалось преобразовать формат изображения")?;
+        out
+    };
+    palette::atomic_write(path, &to_write)
+        .with_context(|| format!("Не удалось записать {}", path.display()))
 }
 
 fn unique_name(base: &str, saved: &[PaletteData]) -> String {
@@ -214,7 +273,8 @@ fn edit_library(
     change: impl FnOnce(&mut Vec<PaletteData>) -> anyhow::Result<String>,
 ) {
     let path = palette::palettes_path();
-    let result = palette::load_saved(&path).and_then(|mut items| {
+    let result = palette::acquire_library_lock(&path).and_then(|_lock| {
+        let mut items = palette::load_saved(&path)?;
         let message = change(&mut items)?;
         palette::save_all(&path, &items)?;
         ui.set_saved(rows(&items));
@@ -313,6 +373,10 @@ fn start_image_analysis(
     error_prefix: &'static str,
 ) {
     if ui.get_loading() {
+        set_status(
+            ui,
+            "Идёт обработка изображения — дождитесь завершения или повторите после.",
+        );
         return;
     }
     ui.set_page(2);
@@ -342,11 +406,11 @@ fn start_image_analysis(
                     });
                 }
                 Err(e) => {
-                    // Не оставляем на экране палитру и превью предыдущего файла.
-                    ui.set_photo_name("".into());
-                    ui.set_photo(Image::default());
-                    ui.set_extracted(ModelRc::default());
-                    set_status(&ui, format!("{error_prefix}{e}"));
+                    // Н4: ошибка нового файла не уничтожает предыдущий результат.
+                    set_status(
+                        &ui,
+                        format!("{error_prefix}{e} Предыдущее изображение сохранено."),
+                    );
                 }
             }
         });
@@ -363,12 +427,16 @@ fn open_image(ui: &AppWindow, path: PathBuf) {
         ui,
         name,
         move || {
-            image::ImageReader::open(&path)?
-                .with_guessed_format()?
-                .decode()
-                .context(
-                    "Не удалось декодировать изображение (поддерживаются PNG, JPEG, WebP, GIF, BMP)",
-                )
+            let meta = std::fs::metadata(&path).context("Не удалось получить размер файла")?;
+            anyhow::ensure!(
+                meta.len() <= 64 * 1024 * 1024,
+                "Файл слишком большой (лимит 64 МБ)"
+            );
+            let bytes = std::fs::read(&path).context("Не удалось прочитать файл")?;
+            decode_image_limited(
+                &bytes,
+                "Не удалось декодировать изображение (поддерживаются PNG, JPEG, WebP, GIF, BMP)",
+            )
         },
         "Не удалось открыть изображение: ",
     );
@@ -401,7 +469,8 @@ fn paste_from_windows_clipboard(ui: &AppWindow) -> PasteAttempt {
                 ui,
                 "Из буфера обмена".into(),
                 move || {
-                    image::load_from_memory(&bytes).context(
+                    decode_image_limited(
+                        &bytes,
                         "Не удалось распознать изображение (поддерживаются PNG, JPEG, WebP, GIF, BMP)",
                     )
                 },
@@ -423,7 +492,7 @@ fn paste_from_windows_clipboard(ui: &AppWindow) -> PasteAttempt {
                     "Из буфера обмена".into(),
                     move || {
                         let data = fetch_image_bytes(&url)?;
-                        image::load_from_memory(&data).context("По ссылке не найдено изображение")
+                        decode_image_limited(&data, "По ссылке не найдено изображение")
                     },
                     "Не удалось открыть изображение из буфера: ",
                 );
@@ -582,7 +651,7 @@ fn handle_drop(ui: &AppWindow, content: dropdata::DropContent) {
                     "Из браузера".into(),
                     move || {
                         let data = fetch_image_bytes(&url)?;
-                        image::load_from_memory(&data).context("По ссылке не найдено изображение")
+                        decode_image_limited(&data, "По ссылке не найдено изображение")
                     },
                     "Не удалось загрузить изображение: ",
                 );
@@ -626,11 +695,17 @@ struct SearchSession {
     colors: Vec<Rgb>,
     keywords: String,
     theme_index: usize,
-    token: Option<String>,
+    source: i32,
+    token_version: u64,
     theme_label: String,
     provider: String,
     note: Option<String>,
     cursor: Option<search::SearchCursor>,
+}
+
+fn runtime_is_current(runtime: &Arc<Mutex<SearchRuntimeState>>, generation: u64) -> bool {
+    let rt = runtime.lock().unwrap();
+    !rt.cancel && rt.generation == generation
 }
 
 struct ProcessedPage {
@@ -650,6 +725,7 @@ fn process_search_page(
     colors: &[Rgb],
     theme_index: usize,
     runtime: &Arc<Mutex<SearchRuntimeState>>,
+    generation: u64,
 ) -> ProcessedPage {
     let search::FetchOutcome {
         mut hits,
@@ -680,16 +756,18 @@ fn process_search_page(
     }
     {
         let mut rt = runtime.lock().unwrap();
-        rt.done = 0;
-        rt.total = total_jobs;
-        rt.stage = format!("Загрузка и проверка превью: 0/{total_jobs}");
+        if !rt.cancel && rt.generation == generation {
+            rt.done = 0;
+            rt.total = total_jobs;
+            rt.stage = format!("Загрузка и проверка превью: 0/{total_jobs}");
+        }
     }
     let results: Mutex<Vec<Option<RefResult>>> =
         Mutex::new((0..total_jobs).map(|_| None).collect());
     let next_idx = AtomicUsize::new(0);
     let rejected_map: Mutex<std::collections::HashMap<&'static str, usize>> =
         Mutex::new(std::collections::HashMap::new());
-    let workers = total_jobs.min(6);
+    let workers = total_jobs.min(8);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let results = &results;
@@ -698,7 +776,7 @@ fn process_search_page(
             let rejected_map = &rejected_map;
             let runtime = &runtime;
             scope.spawn(move || loop {
-                if runtime.lock().unwrap().cancel {
+                if !runtime_is_current(runtime, generation) {
                     break;
                 }
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -707,9 +785,24 @@ fn process_search_page(
                 }
                 let mut hit = jobs[idx].clone();
                 let res = (|| -> Option<RefResult> {
-                    let img = search::download_thumbnail(&hit.thumbnail_url).ok()?;
+                    let img = match search::download_thumbnail(&hit.thumbnail_url) {
+                        Ok(img) => img,
+                        Err(_) => {
+                            *rejected_map
+                                .lock()
+                                .unwrap()
+                                .entry("не загрузилось превью (сеть/таймаут)")
+                                .or_insert(0) += 1;
+                            return None;
+                        }
+                    };
                     let samples = extract::sample(&img);
                     if samples.is_empty() {
+                        *rejected_map
+                            .lock()
+                            .unwrap()
+                            .entry("нет видимых пикселей")
+                            .or_insert(0) += 1;
                         return None;
                     }
                     let extracted = extract::extract_colors(&samples, 6);
@@ -734,16 +827,21 @@ fn process_search_page(
                         bytes: None,
                     })
                 })();
+                if !runtime_is_current(runtime, generation) {
+                    break;
+                }
                 if let Some(r) = res {
                     results.lock().unwrap()[idx] = Some(r);
                 }
                 let mut rt = runtime.lock().unwrap();
-                rt.done = (rt.done + 1).min(total_jobs);
-                rt.stage = format!("Загрузка и проверка превью: {}/{}", rt.done, total_jobs);
+                if !rt.cancel && rt.generation == generation {
+                    rt.done = (rt.done + 1).min(total_jobs);
+                    rt.stage = format!("Загрузка и проверка превью: {}/{}", rt.done, total_jobs);
+                }
             });
         }
     });
-    if runtime.lock().unwrap().cancel {
+    if !runtime_is_current(runtime, generation) {
         return ProcessedPage {
             results: Vec::new(),
             total,
@@ -1039,8 +1137,24 @@ fn write_export_titled(
     );
     let palette = PaletteData::from_rgb(title, &colors.iter().map(|s| rgb(&s)).collect::<Vec<_>>());
     let json = serde_json::to_vec_pretty(&palette)?;
-    // Пользователь уже подтвердил перезапись в системном диалоге сохранения.
-    std::fs::write(path, &json)?;
+    // С21: сравниваем канонические пути (защита от ссылок/альтернативных написаний)
+    // и пишем атомарно, не обрезая существующий файл до завершения записи.
+    let canonical_or_parent = |p: &std::path::Path| -> Option<PathBuf> {
+        if p.exists() {
+            std::fs::canonicalize(p).ok()
+        } else {
+            let parent = p.parent()?.canonicalize().ok()?;
+            let name = p.file_name()?;
+            Some(parent.join(name))
+        }
+    };
+    if let (Some(target), Some(lib)) = (canonical_or_parent(path), canonical_or_parent(&library)) {
+        anyhow::ensure!(
+            target != lib,
+            "Нельзя перезаписать библиотеку избранного. Выберите другое имя файла."
+        );
+    }
+    palette::atomic_write(path, &json)?;
     Ok(())
 }
 
@@ -1293,8 +1407,16 @@ fn setup_editor(ui: &AppWindow) {
             set_status(&ui, "Нет цветов для копирования");
             return;
         }
+        next_copy_generation();
         match copy_text(&text) {
-            Ok(()) => set_status(&ui, format!("Скопировано: {text}")),
+            Ok(()) => set_status(
+                &ui,
+                if text.chars().count() > 120 {
+                    "Скопировано в буфер обмена (длинный URL скрыт в статусе)".to_string()
+                } else {
+                    format!("Скопировано: {text}")
+                },
+            ),
             Err(e) => set_status(&ui, format!("Ошибка буфера обмена: {e}")),
         }
     });
@@ -1312,9 +1434,19 @@ fn setup_editor(ui: &AppWindow) {
     let w = ui.as_weak();
     ui.on_apply_list(move |colors| {
         let Some(ui) = w.upgrade() else { return };
-        if let Some(first) = colors.row_data(0) {
-            ui.set_palette(colors);
-            select(&ui, rgb(&first));
+        // Н2: ахроматические гармонии могут содержать одинаковые цвета — не дублируем их в палитре.
+        let mut unique: Vec<Rgb> = Vec::new();
+        for c in colors.iter().map(|s| rgb(&s)) {
+            if !unique.contains(&c) {
+                unique.push(c);
+            }
+            if unique.len() >= MAX_COLORS {
+                break;
+            }
+        }
+        if let Some(&first) = unique.first() {
+            ui.set_palette(model(unique.into_iter().map(swatch)));
+            select(&ui, first);
             ui.set_page(1);
             set_status(
                 &ui,
@@ -1524,46 +1656,95 @@ fn notify_shell_dir(dir: &std::path::Path) {
 /// и запись в «Программы и компоненты» нативными Win32 API (без PowerShell и скриптов).
 #[cfg(windows)]
 fn migrate_to_install(current: &std::path::Path) -> anyhow::Result<()> {
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     let dir = update::install_dir();
     let target = update::installed_exe();
+    anyhow::ensure!(
+        update::migration_allowed(env!("CARGO_PKG_VERSION"), current, &dir),
+        "В папке установки уже есть более новая или неподтверждённая версия — автоматическая миграция отменена"
+    );
     std::fs::create_dir_all(&dir).context("Не удалось создать папку установки")?;
+    let tmp = dir.join("arronax-colour.exe.new");
+    let mut created_target = false;
     if !update::same_path(current, &target) {
-        let tmp = dir.join("arronax-colour.exe.new");
         std::fs::copy(current, &tmp)
             .context("Не удалось скопировать программу в папку установки")?;
-        std::fs::rename(&tmp, &target)
-            .context("Не удалось заменить программу в папке установки")?;
+        if target.exists() {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!("Файл установки уже существует — миграция отменена");
+        }
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).context("Не удалось заменить программу в папке установки");
+        }
+        created_target = true;
     }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     let folder = start_menu_rusty_dir();
-    create_shortcut(
-        &folder.join("Arronax Colour.lnk"),
-        &target,
-        "",
-        &dir,
-        "Arronax Colour",
-    )?;
-    create_shortcut(
-        &folder.join("Удалить Arronax Colour.lnk"),
-        &target,
-        "--uninstall",
-        &dir,
-        "Удалить Arronax Colour",
-    )?;
-    write_install_registry(&dir, &target)?;
-    notify_shell_dir(&folder);
+    let result = (|| -> anyhow::Result<()> {
+        create_shortcut(
+            &folder.join("Arronax Colour.lnk"),
+            &target,
+            "",
+            &dir,
+            "Arronax Colour",
+        )?;
+        // Если установщик Inno уже есть, его штатный деинсталлятор остаётся владельцем записи.
+        if !dir.join("unins000.exe").exists() {
+            create_shortcut(
+                &folder.join("Удалить Arronax Colour.lnk"),
+                &target,
+                "--uninstall",
+                &dir,
+                "Удалить Arronax Colour",
+            )?;
+            write_install_registry(&dir, &target)?;
+        }
+        update::write_owned_marker(&dir, env!("CARGO_PKG_VERSION"))?;
+        notify_shell_dir(&folder);
+        Ok(())
+    })();
+    unsafe {
+        CoUninitialize();
+    }
+    if let Err(e) = result {
+        if created_target {
+            let _ = std::fs::remove_file(&target);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
-/// Удаление установленной копии, ярлыков и записи «Программы и компоненты» без внешних скриптов.
+/// Удаление устаревшей переносимой установки: удаляются только известные файлы
+/// приложения, без рекурсивного удаления каталога и чужих файлов.
 /// Пользовательские палитры в %APPDATA%\ArronaxColour сохраняются.
 #[cfg(windows)]
 fn run_uninstall() -> anyhow::Result<()> {
     let dir = update::install_dir();
     let folder = start_menu_rusty_dir();
+
+    // Запущенный EXE нельзя удалить напрямую: сначала проверяем право на очистку,
+    // затем уносим его во временную папку и удаляем только известные файлы.
+    anyhow::ensure!(
+        dir.is_absolute(),
+        "Не удалось определить папку установки — удаление отменено"
+    );
+    let cur = std::env::current_exe().ok();
+    let mut moved = None;
+    if let Some(cur) = cur.as_deref() {
+        if update::same_path(cur.parent().unwrap_or(std::path::Path::new("")), &dir) {
+            let tmp =
+                std::env::temp_dir().join(format!("arronax-colour-old-{}.exe", std::process::id()));
+            std::fs::rename(cur, &tmp)
+                .context("Не удалось подготовить запущенный EXE к удалению")?;
+            moved = Some(tmp);
+        }
+    }
+    let leftovers = update::safe_cleanup_install_dir(&dir)?;
     let _ = std::fs::remove_file(folder.join("Arronax Colour.lnk"));
     let _ = std::fs::remove_file(folder.join("Удалить Arronax Colour.lnk"));
     if let Some(profile) = std::env::var_os("USERPROFILE") {
@@ -1574,19 +1755,7 @@ fn run_uninstall() -> anyhow::Result<()> {
         );
     }
     delete_install_registry();
-
-    // Запущенный EXE нельзя удалить напрямую: уносим его во временную папку, затем удаляем папку установки.
-    let mut moved = None;
-    if let Ok(cur) = std::env::current_exe() {
-        if update::same_path(cur.parent().unwrap_or(std::path::Path::new("")), &dir) {
-            let tmp =
-                std::env::temp_dir().join(format!("arronax-colour-old-{}.exe", std::process::id()));
-            if std::fs::rename(&cur, &tmp).is_ok() {
-                moved = Some(tmp);
-            }
-        }
-    }
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = leftovers;
     if let Some(tmp) = moved {
         use windows::core::PCWSTR;
         use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
@@ -1620,7 +1789,17 @@ fn main() -> anyhow::Result<()> {
         {
             if let Ok(current) = std::env::current_exe() {
                 let target = update::installed_exe();
-                if !update::same_path(&current, &target) {
+                if update::same_path(&current, &target) {
+                    // Штатная копия: обновляем owned-метку с актуальной версией.
+                    let _ = update::write_owned_marker(
+                        target.parent().unwrap_or(std::path::Path::new(".")),
+                        env!("CARGO_PKG_VERSION"),
+                    );
+                } else if update::migration_allowed(
+                    env!("CARGO_PKG_VERSION"),
+                    &current,
+                    target.parent().unwrap_or(std::path::Path::new("")),
+                ) {
                     match migrate_to_install(&current) {
                         Ok(()) => {
                             if std::process::Command::new(&target).spawn().is_ok() {
@@ -1682,7 +1861,7 @@ fn main() -> anyhow::Result<()> {
     ui.on_pick_image(move || {
         let Some(ui) = w.upgrade() else { return };
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "bmp"])
+            .add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
             .pick_file()
         {
             open_image(&ui, path);
@@ -1703,12 +1882,20 @@ fn main() -> anyhow::Result<()> {
                     ctrl_down = modifiers.state().control_key();
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
-                    if ctrl_down
-                        && event.state == ElementState::Pressed
-                        && !event.repeat
-                        && event.physical_key == PhysicalKey::Code(KeyCode::KeyV)
-                    {
-                        paste_image(&ui);
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        if event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+                            && (ui.get_search_loading() || ui.get_search_loading_more())
+                        {
+                            ui.invoke_cancel_search();
+                        }
+                        // В9: при фокусе в текстовом поле не перехватываем Ctrl+V —
+                        // вставка текста/ссылки должна обрабатываться самим полем.
+                        if ctrl_down
+                            && !ui.get_text_input_focused()
+                            && event.physical_key == PhysicalKey::Code(KeyCode::KeyV)
+                        {
+                            paste_image(&ui);
+                        }
                     }
                 }
                 WindowEvent::DroppedFile(path) => {
@@ -1778,14 +1965,22 @@ fn main() -> anyhow::Result<()> {
             ui.set_status(format!("Скачиваем версию {} с GitHub…", info.version).into());
             let weak = w.clone();
             std::thread::spawn(move || {
-                let res = update::download_and_install(&info);
+                let res = update::download_and_install(&info, |warning| {
+                    rfd::MessageDialog::new()
+                        .set_title("Подтверждение обновления")
+                        .set_description(warning)
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .set_level(rfd::MessageLevel::Warning)
+                        .show()
+                        == rfd::MessageDialogResult::Yes
+                });
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = weak.upgrade() else { return };
                     match res {
                         Ok(()) => {
                             ui.set_update_text("Перезапуск…".into());
                             ui.set_status(
-                                "Обновление скачано. Приложение закроется и запустится заново."
+                                "Установщик проверен по SHA-256 и передан системе. Приложение закроется и запустится заново."
                                     .into(),
                             );
                             let _ = slint::quit_event_loop();
@@ -1805,6 +2000,7 @@ fn main() -> anyhow::Result<()> {
     let ref_results: Arc<Mutex<Vec<RefResult>>> = Arc::new(Mutex::new(Vec::new()));
     let pinterest_token: Arc<Mutex<Option<String>>> =
         Arc::new(Mutex::new(search::load_pinterest_token()));
+    let pinterest_token_version = Arc::new(AtomicU64::new(0));
     ui.set_pinterest_has_token(pinterest_token.lock().unwrap().is_some());
     let search_runtime: Arc<Mutex<SearchRuntimeState>> =
         Arc::new(Mutex::new(SearchRuntimeState::default()));
@@ -1839,6 +2035,7 @@ fn main() -> anyhow::Result<()> {
         let w = ui.as_weak();
         let store = ref_results.clone();
         let token_state = pinterest_token.clone();
+        let token_version_state = pinterest_token_version.clone();
         let runtime = search_runtime.clone();
         let session = search_session.clone();
         ui.on_search_images(move || {
@@ -1873,6 +2070,7 @@ fn main() -> anyhow::Result<()> {
             }
             let keywords = ui.get_search_query().to_string();
             let token_for_search = if source == 1 { token } else { None };
+            let token_version = token_version_state.load(Ordering::SeqCst);
             let theme_index = ui
                 .get_search_theme()
                 .clamp(0, search::theme_count().saturating_sub(1) as i32)
@@ -1922,10 +2120,16 @@ fn main() -> anyhow::Result<()> {
                         )?,
                         None => search::fetch_first_page(&colors, &keywords, theme_index)?,
                     };
-                    if runtime2.lock().unwrap().cancel {
+                    if !runtime_is_current(&runtime2, gen) {
                         return Err(anyhow::anyhow!("__cancelled__"));
                     }
-                    Ok(process_search_page(outcome, &colors, theme_index, &runtime2))
+                    Ok(process_search_page(
+                        outcome,
+                        &colors,
+                        theme_index,
+                        &runtime2,
+                        gen,
+                    ))
                 })();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     let still_current = {
@@ -1951,7 +2155,7 @@ fn main() -> anyhow::Result<()> {
                                 reject_reasons,
                             } = page;
                             let n = results.len();
-                            let has_more = n > 0 && next.is_some();
+                            let has_more = next.is_some();
                             {
                                 let mut g = store2.lock().unwrap();
                                 *g = results;
@@ -1969,15 +2173,18 @@ fn main() -> anyhow::Result<()> {
                                 ui.set_search_row_count(g.len().div_ceil(2) as i32);
                             }
                             ui.set_search_has_more(has_more);
+                            let has_next = next.is_some();
+                            ui.set_search_has_more(has_next);
                             *session2.lock().unwrap() = Some(SearchSession {
                                 colors: colors.clone(),
                                 keywords: keywords.clone(),
                                 theme_index,
-                                token: token_for_search.clone(),
+                                source,
+                                token_version,
                                 theme_label: theme_label.clone(),
                                 provider: provider.clone(),
                                 note: note.clone(),
-                                cursor: if n > 0 { next } else { None },
+                                cursor: next,
                             });
                             if n == 0 {
                                 let msg = if raw_count == 0 {
@@ -1997,7 +2204,13 @@ fn main() -> anyhow::Result<()> {
                                         "{provider}: подходящие референсы есть, но не удалось загрузить превью. Проверьте интернет и повторите поиск."
                                     )
                                 };
-                                ui.set_search_message(msg.clone().into());
+                                if has_more {
+                                    ui.set_search_message(
+                                        format!("{msg} Можно нажать «Показать ещё».").into(),
+                                    );
+                                } else {
+                                    ui.set_search_message(msg.clone().into());
+                                }
                                 set_status(&ui, msg);
                             } else {
                                 let mut msg = format!(
@@ -2008,7 +2221,7 @@ fn main() -> anyhow::Result<()> {
                                 }
                                 if rejected > 0 {
                                     msg.push_str(&format!(
-                                        " Отсеяно фильтрами качества: {rejected} ({reject_reasons})."
+                                        " Не вошло в выдачу (фильтры/загрузка): {rejected} ({reject_reasons})."
                                     ));
                                 }
                                 if !has_more {
@@ -2040,6 +2253,8 @@ fn main() -> anyhow::Result<()> {
         let store = ref_results.clone();
         let runtime = search_runtime.clone();
         let session = search_session.clone();
+        let token_state = pinterest_token.clone();
+        let token_version_state = pinterest_token_version.clone();
         ui.on_load_more_refs(move || {
             let Some(ui) = w.upgrade() else { return };
             if ui.get_search_loading() || ui.get_search_loading_more() {
@@ -2053,6 +2268,40 @@ fn main() -> anyhow::Result<()> {
                 ui.set_search_message("Больше результатов нет.".into());
                 return;
             };
+            // С8: если палитра/тема/ключевые слова/источник или токен изменились,
+            // не продолжаем старую сессию «молча» — просим повторить поиск.
+            let cur_colors: Vec<Rgb> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
+            let cur_kw = ui.get_search_query().trim().to_string();
+            let cur_theme = ui
+                .get_search_theme()
+                .clamp(0, search::theme_count().saturating_sub(1) as i32)
+                as usize;
+            let cur_source = if ui.get_search_source() == 1 { 1 } else { 0 };
+            if cur_colors != sess.colors
+                || cur_kw != sess.keywords.trim()
+                || cur_theme != sess.theme_index
+                || cur_source != sess.source
+                || token_version_state.load(Ordering::SeqCst) != sess.token_version
+            {
+                ui.set_search_has_more(false);
+                ui.set_search_message(
+                    "Параметры поиска изменились — нажмите «Найти» заново для новой порции."
+                        .into(),
+                );
+                return;
+            }
+            let token_now = if sess.source == 1 {
+                token_state.lock().unwrap().clone()
+            } else {
+                None
+            };
+            if sess.source == 1 && token_now.is_none() {
+                ui.set_search_has_more(false);
+                ui.set_search_message(
+                    "Токен Pinterest удалён — нажмите «Найти» заново для новой порции.".into(),
+                );
+                return;
+            }
             let gen = reset_search_runtime(&runtime);
             {
                 let mut rt = runtime.lock().unwrap();
@@ -2073,14 +2322,32 @@ fn main() -> anyhow::Result<()> {
             let session2 = session.clone();
             std::thread::spawn(move || {
                 let res: anyhow::Result<ProcessedPage> = (|| {
-                    let outcome = search::fetch_next_page(
+                    let mut outcome = search::fetch_next_page(
                         &cursor,
-                        sess.token.as_deref(),
+                        token_now.as_deref(),
                         &sess.colors,
                         &sess.keywords,
                         sess.theme_index,
                     )?;
-                    if runtime2.lock().unwrap().cancel {
+                    // С7: исключаем уже показанные id/ссылки до отбора и truncate(6),
+                    // чтобы дубликаты не вытесняли новые карточки.
+                    {
+                        let g = store2.lock().unwrap();
+                        let existing: std::collections::HashSet<String> = g
+                            .iter()
+                            .flat_map(|r| {
+                                [Some(r.hit.id.clone()), Some(r.hit.landing_url.clone())]
+                            })
+                            .flatten()
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        outcome.hits.retain(|h| {
+                            !existing.contains(&h.id)
+                                && (h.landing_url.is_empty()
+                                    || !existing.contains(&h.landing_url))
+                        });
+                    }
+                    if !runtime_is_current(&runtime2, gen) {
                         return Err(anyhow::anyhow!("__cancelled__"));
                     }
                     Ok(process_search_page(
@@ -2088,6 +2355,7 @@ fn main() -> anyhow::Result<()> {
                         &sess.colors,
                         sess.theme_index,
                         &runtime2,
+                        gen,
                     ))
                 })();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -2122,8 +2390,12 @@ fn main() -> anyhow::Result<()> {
                                     .into_iter()
                                     .filter(|r| !existing.contains(&r.hit.id))
                                     .collect();
-                                added = fresh.len();
+                                added = fresh.len().min(60usize.saturating_sub(g.len()));
                                 g.extend(fresh);
+                                // С12: ограничиваем хранимый список, чтобы память и пересборка UI не росли бесконечно.
+                                if g.len() > 60 {
+                                    g.truncate(60);
+                                }
                                 let cards: Vec<RefCard> = g
                                     .iter()
                                     .enumerate()
@@ -2253,27 +2525,37 @@ fn main() -> anyhow::Result<()> {
                 return;
             };
             set_status(&ui, "Скачиваем изображение для копирования…");
+            let copy_gen = next_copy_generation();
             let weak = w.clone();
             std::thread::spawn(move || {
                 let res: anyhow::Result<image::RgbaImage> = (|| {
                     let bytes = match cached {
                         Some(bytes) => bytes,
-                        None => search::download_bytes(&url, 64 * 1024 * 1024, 25)?,
+                        None => search::download_bytes(&url, 64 * 1024 * 1024, 20)?,
                     };
-                    Ok(image::load_from_memory(&bytes)
-                        .context("Не удалось распознать изображение")?
+                    Ok(decode_image_limited(&bytes, "Не удалось распознать изображение")?
                         .to_rgba8())
                 })();
                 let _ = weak.upgrade_in_event_loop(move |ui| match res {
-                    Ok(rgba) => match copy_rgba_to_clipboard(&rgba) {
-                        Ok(()) => set_status(
-                            &ui,
-                            format!("Изображение «{title}» скопировано в буфер обмена"),
-                        ),
-                        Err(e) => {
-                            set_status(&ui, format!("Не удалось скопировать изображение: {e}"))
+                    Ok(rgba) => {
+                        // С18: позднее завершение не должно перезаписать более свежий буфер.
+                        if COPY_GENERATION.load(Ordering::SeqCst) != copy_gen {
+                            set_status(
+                                &ui,
+                                "Буфер обмена уже изменён другим действием — копирование картинки отменено",
+                            );
+                            return;
                         }
-                    },
+                        match copy_rgba_to_clipboard(&rgba) {
+                            Ok(()) => set_status(
+                                &ui,
+                                format!("Изображение «{title}» скопировано в буфер обмена"),
+                            ),
+                            Err(e) => {
+                                set_status(&ui, format!("Не удалось скопировать изображение: {e}"))
+                            }
+                        }
+                    }
                     Err(e) => set_status(
                         &ui,
                         format!("Не удалось скачать изображение для копирования: {e}"),
@@ -2315,11 +2597,9 @@ fn main() -> anyhow::Result<()> {
                 let res = (|| -> anyhow::Result<()> {
                     let bytes = match cached {
                         Some(bytes) => bytes,
-                        None => search::download_bytes(&url, 64 * 1024 * 1024, 25)?,
+                        None => search::download_bytes(&url, 64 * 1024 * 1024, 20)?,
                     };
-                    std::fs::write(&path, &bytes)
-                        .with_context(|| format!("Не удалось записать файл {}", path.display()))?;
-                    Ok(())
+                    save_image_file(&path, &bytes)
                 })();
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = weak.upgrade() else { return };
@@ -2361,7 +2641,11 @@ fn main() -> anyhow::Result<()> {
                 );
                 return;
             }
-            let url = search::pinterest_search_url(&colors, &keywords);
+            let theme_index = ui
+                .get_search_theme()
+                .clamp(0, search::theme_count().saturating_sub(1) as i32)
+                as usize;
+            let url = search::pinterest_search_url(&colors, &keywords, theme_index);
             match open_external_url(&url) {
                 Ok(()) => set_status(&ui, "Pinterest открыт в браузере"),
                 Err(e) => set_status(&ui, format!("Не удалось открыть браузер: {e}")),
@@ -2440,14 +2724,24 @@ fn main() -> anyhow::Result<()> {
     {
         let w = ui.as_weak();
         let state = pinterest_token.clone();
+        let version = pinterest_token_version.clone();
+        let runtime = search_runtime.clone();
+        let session = search_session.clone();
         ui.on_save_pinterest_token(move || {
             let Some(ui) = w.upgrade() else { return };
             let token = ui.get_pinterest_token().trim().to_string();
             match search::save_pinterest_token(&token) {
                 Ok(()) => {
                     *state.lock().unwrap() = Some(token);
+                    version.fetch_add(1, Ordering::SeqCst);
+                    cancel_search_runtime(&runtime);
+                    *session.lock().unwrap() = None;
                     ui.set_pinterest_has_token(true);
                     ui.set_pinterest_token("".into());
+                    ui.set_search_loading(false);
+                    ui.set_search_loading_more(false);
+                    ui.set_search_has_more(false);
+                    ui.set_search_progress("".into());
                     ui.set_search_message(
                         "Токен Pinterest сохранён локально. Нажмите «Найти в Pinterest».".into(),
                     );
@@ -2463,12 +2757,27 @@ fn main() -> anyhow::Result<()> {
     {
         let w = ui.as_weak();
         let state = pinterest_token.clone();
+        let version = pinterest_token_version.clone();
+        let runtime = search_runtime.clone();
+        let session = search_session.clone();
         ui.on_clear_pinterest_token(move || {
             let Some(ui) = w.upgrade() else { return };
-            search::clear_pinterest_token();
+            if let Err(e) = search::clear_pinterest_token() {
+                let msg = format!("Не удалось удалить токен Pinterest: {e}");
+                ui.set_search_message(msg.clone().into());
+                set_status(&ui, msg);
+                return;
+            }
             *state.lock().unwrap() = None;
+            version.fetch_add(1, Ordering::SeqCst);
+            cancel_search_runtime(&runtime);
+            *session.lock().unwrap() = None;
             ui.set_pinterest_has_token(false);
             ui.set_pinterest_token("".into());
+            ui.set_search_loading(false);
+            ui.set_search_loading_more(false);
+            ui.set_search_has_more(false);
+            ui.set_search_progress("".into());
             ui.set_search_message(
                 "Токен Pinterest удалён. Для API нужен новый токен (pins:read).".into(),
             );
@@ -2531,16 +2840,19 @@ fn main() -> anyhow::Result<()> {
                 set_status(&ui, msg);
                 return;
             };
-            cancel_search_runtime(&runtime);
-            *session.lock().unwrap() = None;
+            let gen = reset_search_runtime(&runtime);
+            {
+                let mut rt = runtime.lock().unwrap();
+                rt.stage = "Чтение картинки из буфера…".to_string();
+            }
             ui.set_search_loading(true);
             ui.set_search_loading_more(false);
-            ui.set_search_has_more(false);
-            ui.set_search_progress("Чтение картинки из буфера…".into());
+            ui.set_search_progress("Чтение картинки из буфера… · обычно 2–5 с".into());
             ui.set_search_message("Читаем картинку из буфера…".into());
             set_status(&ui, "Добавляем референс из буфера…");
             let weak = w.clone();
             let store2 = store.clone();
+            let session2 = session.clone();
             let runtime2 = runtime.clone();
             std::thread::spawn(move || {
                 let res: anyhow::Result<RefResult> = (|| {
@@ -2559,25 +2871,37 @@ fn main() -> anyhow::Result<()> {
                     manual_ref_result(&img, bytes, link, &target)
                 })();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
+                    // В7: поздний/отменённый результат вставки не должен менять новую выдачу.
+                    if !runtime_is_current(&runtime2, gen) {
+                        return;
+                    }
                     ui.set_search_loading(false);
                     ui.set_search_progress("".into());
                     {
                         let mut rt = runtime2.lock().unwrap();
                         rt.started = None;
-                        rt.cancel = false;
                     }
                     match res {
                         Ok(r) => {
-                            let mut g = store2.lock().unwrap();
-                            g.insert(0, r);
-                            let cards: Vec<RefCard> =
-                                g.iter().enumerate().map(|(i, r)| ref_card(i, r)).collect();
-                            if let Some(first) = g.first() {
-                                set_ref_selected(&ui, first, 0);
+                            {
+                                let mut g = store2.lock().unwrap();
+                                g.insert(0, r);
+                                // С12/В11: не копим оригиналы ручных вставок без предела.
+                                for old in g.iter_mut().skip(8) {
+                                    old.bytes = None;
+                                }
+                                if g.len() > 60 {
+                                    g.truncate(60);
+                                }
+                                let cards: Vec<RefCard> =
+                                    g.iter().enumerate().map(|(i, r)| ref_card(i, r)).collect();
+                                if let Some(first) = g.first() {
+                                    set_ref_selected(&ui, first, 0);
+                                }
+                                ui.set_search_row_count(g.len().div_ceil(2) as i32);
+                                ui.set_search_results(model(cards.into_iter()));
                             }
-                            ui.set_search_row_count(g.len().div_ceil(2) as i32);
-                            drop(g);
-                            ui.set_search_results(model(cards.into_iter()));
+                            *session2.lock().unwrap() = None;
                             ui.set_search_has_more(false);
                             ui.set_search_message(
                                 "Референс из буфера добавлен: палитра извлечена, доступны копирование, сохранение, избранное и перенос в «Круги»."
@@ -2586,6 +2910,7 @@ fn main() -> anyhow::Result<()> {
                             set_status(&ui, "Референс из буфера добавлен");
                         }
                         Err(e) => {
+                            // Ошибка вставки не должна лишать прежнюю выдачу курсора/сессии.
                             let msg = format!("Не удалось добавить референс из буфера: {e}");
                             ui.set_search_message(msg.clone().into());
                             set_status(&ui, msg);
@@ -2848,5 +3173,54 @@ mod tests {
         ];
         assert_eq!(unique_name("Закат", &saved), "Закат 1");
         assert_eq!(unique_name("", &saved), "Моя палитра 2");
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn image_save_checks_format_and_converts_to_jpeg() {
+        let dir = std::env::temp_dir().join(format!(
+            "arronax-save-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 40, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let jpg = dir.join("ref.jpg");
+        save_image_file(&jpg, &png).unwrap();
+        let saved = std::fs::read(&jpg).unwrap();
+        assert!(
+            saved.starts_with(b"\xFF\xD8"),
+            "PNG must be converted for .jpg"
+        );
+        assert!(image::load_from_memory(&saved).is_ok());
+        // HTML с кодом 200/мусор не должен сохраняться как картинка.
+        let bad = dir.join("bad.png");
+        assert!(save_image_file(&bad, b"<html>error</html>").is_err());
+        assert!(!bad.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_generation_isolates_cancelled_and_new_tasks() {
+        let rt = Arc::new(Mutex::new(SearchRuntimeState::default()));
+        let g1 = reset_search_runtime(&rt);
+        assert!(runtime_is_current(&rt, g1));
+        cancel_search_runtime(&rt);
+        assert!(!runtime_is_current(&rt, g1));
+        let g2 = reset_search_runtime(&rt);
+        assert!(runtime_is_current(&rt, g2));
+        assert!(!runtime_is_current(&rt, g1));
+        assert!(g2 > g1);
     }
 }

@@ -6,7 +6,7 @@ use crate::dropdata::{dib_to_bmp, resolve_clipboard, resolve_drop, DropContent};
 use std::ffi::c_void;
 use std::sync::mpsc::Sender;
 use windows::core::{implement, Ref, Result as WinResult};
-use windows::Win32::Foundation::{HGLOBAL, HWND, POINTL};
+use windows::Win32::Foundation::{HWND, POINTL};
 use windows::Win32::System::Com::{
     IDataObject, IStream, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STREAM_SEEK_SET,
     TYMED_HGLOBAL, TYMED_ISTREAM,
@@ -125,6 +125,13 @@ fn enumerate_formats(data: &IDataObject) -> Vec<String> {
             break;
         }
         out.push(format_name(fmt[0].cfFormat as u32));
+        if !fmt[0].ptd.is_null() {
+            unsafe {
+                windows::Win32::System::Com::CoTaskMemFree(Some(
+                    fmt[0].ptd as *const std::ffi::c_void,
+                ));
+            }
+        }
     }
     out
 }
@@ -173,30 +180,42 @@ fn get_stream_bytes(data: &IDataObject, cf: u32, lindex: i32) -> Option<Vec<u8>>
     };
     let mut medium: STGMEDIUM = unsafe { data.GetData(&fmt).ok()? };
     let mut out = Vec::new();
+    let mut failed = false;
     unsafe {
         let stream_opt: &Option<IStream> = &medium.u.pstm;
         if let Some(stream) = stream_opt {
-            let _ = stream.Seek(0, STREAM_SEEK_SET, None);
+            if stream.Seek(0, STREAM_SEEK_SET, None).is_err() {
+                failed = true;
+            }
             let mut chunk = [0u8; 65536];
-            loop {
+            while !failed {
                 let mut read = 0u32;
                 let hr = stream.Read(
                     chunk.as_mut_ptr() as *mut c_void,
                     chunk.len() as u32,
                     Some(&mut read),
                 );
-                if hr.0 < 0 || read == 0 {
+                if hr.0 < 0 {
+                    failed = true;
+                } else if read == 0 {
                     break;
-                }
-                out.extend_from_slice(&chunk[..read as usize]);
-                if out.len() > 64 * 1024 * 1024 {
-                    break;
+                } else {
+                    out.extend_from_slice(&chunk[..read as usize]);
+                    if out.len() > 64 * 1024 * 1024 {
+                        failed = true;
+                    }
                 }
             }
+        } else {
+            failed = true;
         }
         ReleaseStgMedium(&mut medium);
     }
-    (!out.is_empty()).then_some(out)
+    if failed || out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn get_bytes(data: &IDataObject, cf: u32) -> Option<Vec<u8>> {
@@ -310,16 +329,27 @@ pub(crate) struct ClipboardPayload {
 pub(crate) fn collect_payload(data: &IDataObject) -> ClipboardPayload {
     let formats = enumerate_formats(data);
     let files = get_files(data).unwrap_or_default();
+    // C14: если уже есть готовые файлы-картинки (Проводник/Telegram CF_HDROP),
+    // не читаем остальные тяжёлые представления.
+    if files.iter().any(|p| crate::dropdata::is_image_file(p)) {
+        return ClipboardPayload {
+            files,
+            bytes: None,
+            html: None,
+            url: None,
+            text: None,
+            formats,
+        };
+    }
     let mut image_bytes = None;
     if let Some(png) = get_bytes(data, clipboard_format("PNG")) {
-        if png.starts_with(b"\x89PNG") {
+        if png.starts_with(b"\x89PNG\r\n\x1a\n") {
             image_bytes = Some(png);
         }
     }
     if image_bytes.is_none() {
-        for cf in [8u32, 17u32] {
-            // CF_DIB, затем CF_DIBV5; берём только тот вариант, который реально декодируется,
-            // иначе остаётся запасной путь arboard или понятная ошибка.
+        // C15: сначала CF_DIBV5 (с альфа-каналом), затем CF_DIB.
+        for cf in [17u32, 8u32] {
             if let Some(dib) = get_bytes(data, cf) {
                 if let Some(bmp) = dib_to_bmp(&dib) {
                     if image::load_from_memory(&bmp).is_ok() {
@@ -370,31 +400,36 @@ fn parse_data_object(data: &IDataObject) -> DropContent {
 /// CF_HDROP (файлы-картинки), PNG, CF_DIB/CF_DIBV5, HTML Format, URL, text/uri-list.
 /// Возвращает None только если сам буфер недоступен (тогда main пробует arboard).
 pub(crate) fn read_clipboard() -> Option<(DropContent, Option<String>)> {
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::Ole::OleGetClipboard;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let data = OleGetClipboard().ok()?;
-        let p = collect_payload(&data);
-        let source_url = crate::dropdata::clipboard_source_url(
-            p.html.as_deref(),
-            p.url.as_deref(),
-            p.text.as_deref(),
-        );
-        let content = resolve_clipboard(
-            p.files,
-            p.bytes,
-            p.html.as_deref(),
-            p.url.as_deref(),
-            p.text.as_deref(),
-            &p.formats,
-        );
-        Some((content, source_url))
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr.is_err() {
+            return None;
+        }
+        // C16: освобождаем COM-объекты до парного CoUninitialize.
+        let result = (|| {
+            let data = OleGetClipboard().ok()?;
+            let p = collect_payload(&data);
+            let source_url = crate::dropdata::clipboard_source_url(
+                p.html.as_deref(),
+                p.url.as_deref(),
+                p.text.as_deref(),
+            );
+            let content = resolve_clipboard(
+                p.files,
+                p.bytes,
+                p.html.as_deref(),
+                p.url.as_deref(),
+                p.text.as_deref(),
+                &p.formats,
+            );
+            Some((content, source_url))
+        })();
+        CoUninitialize();
+        result
     }
 }
-
-#[allow(dead_code)]
-fn _assert_hglobal(_: HGLOBAL) {}
 
 #[cfg(test)]
 mod tests {

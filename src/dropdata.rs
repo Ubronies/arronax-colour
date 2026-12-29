@@ -16,7 +16,7 @@ pub fn is_image_file(path: &str) -> bool {
 }
 
 pub fn has_image_signature(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG")
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"BM")
         || bytes.starts_with(b"\xFF\xD8")
         || bytes.starts_with(b"GIF87a")
@@ -49,10 +49,8 @@ fn url_candidate(html: Option<&str>, url: Option<&str>, text: Option<&str>) -> O
     }
     candidates.into_iter().find(|u| {
         let l = u.to_ascii_lowercase();
-        l.starts_with("http://")
-            || l.starts_with("https://")
-            || l.starts_with("file://")
-            || l.starts_with("data:image/")
+        // C17: из HTML/текста не открываем локальные file:// пути автоматически.
+        l.starts_with("http://") || l.starts_with("https://") || l.starts_with("data:image/")
     })
 }
 
@@ -65,8 +63,11 @@ pub fn resolve_drop(
     text: Option<&str>,
     formats: &[String],
 ) -> DropContent {
-    if !files.is_empty() {
-        return DropContent::Files(files);
+    // C15: единый приоритет для drag-and-drop и буфера — файлы-картинки,
+    // затем валидные байты картинки, затем URL/HTML.
+    let image_files: Vec<String> = files.iter().filter(|p| is_image_file(p)).cloned().collect();
+    if !image_files.is_empty() {
+        return DropContent::Files(image_files);
     }
     if let Some(bytes) = bytes {
         if has_image_signature(&bytes) {
@@ -165,31 +166,55 @@ pub fn extract_img_src(html: &str) -> Option<String> {
             .map(|p| tag_start + p)
             .unwrap_or(html.len());
         let tag = &html[tag_start..tag_end];
-        let tag_lower = &lower[tag_start..tag_end];
-        if let Some(src_pos) = tag_lower.find("src") {
-            let after = &tag[src_pos + 3..];
-            let after_trim = after.trim_start();
-            if let Some(rest) = after_trim.strip_prefix('=') {
-                let rest = rest.trim_start();
-                let quote = rest.chars().next()?;
-                let value = if quote == '"' || quote == '\'' {
-                    let body = &rest[1..];
-                    let end = body.find(quote).unwrap_or(body.len());
-                    &body[..end]
-                } else {
-                    let end = rest
-                        .find(|c: char| c.is_whitespace() || c == '>')
-                        .unwrap_or(rest.len());
-                    &rest[..end]
-                };
-                let value = decode_entities(value.trim());
-                if !value.is_empty() {
-                    return Some(value);
-                }
-            }
+        if let Some(value) = find_src_attribute(tag) {
+            return Some(value);
         }
         start = tag_end;
         if start >= lower.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn find_src_attribute(tag: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("src") {
+        let idx = search_from + rel;
+        let before_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        let mut j = idx + 3;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if before_ok && bytes.get(j) == Some(&b'=') {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return None;
+            }
+            let quote = bytes[j] as char;
+            let rest = &tag[j + 1..];
+            let value = if quote == '"' || quote == '\'' {
+                let end = rest.find(quote).unwrap_or(rest.len());
+                &rest[..end]
+            } else {
+                let rest = &tag[j..];
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == '>')
+                    .unwrap_or(rest.len());
+                &rest[..end]
+            };
+            let value = decode_entities(value.trim());
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+        search_from = idx + 3;
+        if search_from >= lower.len() {
             break;
         }
     }
@@ -211,10 +236,13 @@ pub fn resolve_url(base: Option<&str>, src: &str) -> Option<String> {
     let lower = src.to_ascii_lowercase();
     if lower.starts_with("http://")
         || lower.starts_with("https://")
-        || lower.starts_with("file://")
         || lower.starts_with("data:image/")
     {
         return Some(src.to_string());
+    }
+    if lower.starts_with("file://") {
+        // Прямой локальный путь допускается только вне HTML-контекста (не через resolve_url).
+        return None;
     }
     let base = base?.trim();
     if src.starts_with("//") {
@@ -222,15 +250,14 @@ pub fn resolve_url(base: Option<&str>, src: &str) -> Option<String> {
         return Some(format!("{scheme}:{src}"));
     }
     if let Some((scheme, rest)) = base.split_once("://") {
-        if let Some(slash) = rest.find('/') {
-            let host = &rest[..slash];
-            if src.starts_with('/') {
-                return Some(format!("{scheme}://{host}{src}"));
-            }
-            let dir = &rest[..rest.rfind('/')?];
-            return Some(format!("{scheme}://{dir}/{src}"));
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        let host = &rest[..host_end];
+        if src.starts_with('/') {
+            return Some(format!("{scheme}://{host}{src}"));
         }
-        return Some(format!("{scheme}://{rest}/{src}"));
+        let dir = rest.rfind('/').map(|p| &rest[..p]).unwrap_or(host);
+        return Some(format!("{scheme}://{dir}/{src}"));
     }
     if src.starts_with('/') {
         return None;
@@ -278,7 +305,11 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    let bytes: Vec<u8> = s.bytes().filter(|&b| b != b'=').collect();
+    let trimmed = s.trim_end_matches('=');
+    if s.len() - trimmed.len() > 2 {
+        return None;
+    }
+    let bytes: Vec<u8> = trimmed.bytes().collect();
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
     for chunk in bytes.chunks(4) {
         if chunk.len() < 2 {
@@ -336,34 +367,53 @@ pub fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Преобразует file:///C:/path в обычный путь Windows.
+/// Преобразует file:///C:/path в обычный путь Windows без паники на некорректном UTF-8.
 pub fn file_url_to_path(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("file:///")?;
-    let decoded = percent_decode(rest);
+    let lower = url.to_ascii_lowercase();
+    let rest = if lower.starts_with("file:///") {
+        &url[8..]
+    } else {
+        url.strip_prefix("file://localhost/")?
+    };
+    let decoded = percent_decode(rest)?;
     let path = decoded.replace('/', "\\");
-    if path.len() >= 2 && path.as_bytes()[1] == b':' {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
         Some(path)
     } else {
         None
     }
 }
 
-fn percent_decode(s: &str) -> String {
+/// Побайтовое percent-декодирование; невалидный UTF-8 возвращает None.
+fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
+    let hex = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
+        if b[i] == b'%' {
+            if i + 2 >= b.len() {
+                return None;
             }
+            let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) else {
+                return None;
+            };
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -551,5 +601,69 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 14 + 40);
         assert_eq!(bmp.len(), 14 + 44);
         assert!(dib_to_bmp(&[0u8; 10]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_file_url_does_not_panic() {
+        assert_eq!(file_url_to_path("file:///C:/%E"), None);
+        assert_eq!(file_url_to_path("file:///C:/%E2%82"), None);
+        assert_eq!(file_url_to_path("file:///C:/%ZZ"), None);
+        assert_eq!(file_url_to_path("file:///relative/path"), None);
+        assert_eq!(
+            file_url_to_path("file:///C:/plain.png").as_deref(),
+            Some("C:\\plain.png")
+        );
+        let decoded =
+            file_url_to_path("file:///C:/%D0%BF%D0%B0%D0%BB%D0%B8%D1%82%D1%80%D0%B0.png").unwrap();
+        assert!(decoded.ends_with("палитра.png"));
+    }
+
+    #[test]
+    fn img_src_ignores_srcset_and_data_src() {
+        let html = r#"<img data-src="placeholder.png" srcset="a.png 1x, b.png 2x" alt="x" src="real.png?x=1&amp;y=2">"#;
+        assert_eq!(extract_img_src(html).as_deref(), Some("real.png?x=1&y=2"));
+        assert_eq!(extract_img_src("<img srcset=\"only.png 1x\">"), None);
+    }
+
+    #[test]
+    fn file_url_from_html_is_not_opened_and_drop_priority_is_unified() {
+        let html =
+            "SourceURL:file:///C:/secret.txt\r\n<html><img src=\"file:///C:/secret.png\"></html>";
+        assert!(!matches!(
+            resolve_drop(vec![], None, Some(html), None, None, &[]),
+            DropContent::Url(_)
+        ));
+        let png = b"\x89PNG\r\n\x1a\nrest".to_vec();
+        assert_eq!(
+            resolve_drop(
+                vec!["C:/Temp/note.txt".into()],
+                Some(png.clone()),
+                None,
+                None,
+                None,
+                &[]
+            ),
+            DropContent::Bytes(png)
+        );
+        assert_eq!(
+            resolve_url(
+                Some("https://site.example/gallery/index.html?x=1#top"),
+                "img/photo.jpg"
+            )
+            .as_deref(),
+            Some("https://site.example/gallery/img/photo.jpg")
+        );
+    }
+
+    #[test]
+    fn base64_padding_is_not_stripped_in_the_middle() {
+        assert_eq!(base64_decode("YQ==").as_deref(), Some(&b"a"[..]));
+        assert_eq!(base64_decode("YQ=a"), None);
+        assert_eq!(base64_decode("YQ==="), None);
     }
 }

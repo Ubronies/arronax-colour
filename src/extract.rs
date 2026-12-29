@@ -28,8 +28,10 @@ pub fn sample(img: &impl GenericImageView<Pixel = Rgba<u8>>) -> Vec<Lab> {
             out.push(Rgb::new(r, g, b).oklab());
         }
     }
-    // У маленькой непрозрачной детали на большом холсте выборка может целиком попасть в фон.
-    if out.is_empty() && total > count {
+    // С19: у разреженного рисунка/маленькой детали на прозрачном холсте выборка
+    // может дать слишком мало видимых пикселей — тогда честно собираем видимые пиксели полным проходом.
+    if out.len() < 512 && total > count {
+        out.clear();
         out.extend(
             img.pixels()
                 .filter_map(|(_, _, p)| {
@@ -375,5 +377,34 @@ mod tests {
         }
         assert_eq!(extract_colors(&samples, 7).len(), 6);
         assert_eq!(extract_colors(&samples, 8).len(), 6);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn sparse_two_color_detail_is_not_reported_as_100_percent() {
+        let mut img = RgbaImage::from_pixel(1024, 1024, Rgba([0, 0, 0, 0]));
+        for x in 0..32 {
+            img.put_pixel(x, 0, Rgba([255, 0, 0, 255]));
+            img.put_pixel(x + 32, 0, Rgba([0, 0, 255, 255]));
+        }
+        let samples = sample(&img);
+        assert_eq!(samples.len(), 64);
+        let colors = extract_colors(&samples, 2);
+        assert_eq!(colors.len(), 2);
+        let red = colors
+            .iter()
+            .find(|c| c.color.r > 200 && c.color.b < 60)
+            .unwrap();
+        let blue = colors
+            .iter()
+            .find(|c| c.color.b > 200 && c.color.r < 60)
+            .unwrap();
+        assert!((red.share - 0.5).abs() < 0.02, "red share {}", red.share);
+        assert!((blue.share - 0.5).abs() < 0.02, "blue share {}", blue.share);
     }
 }

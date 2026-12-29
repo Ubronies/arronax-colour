@@ -305,8 +305,8 @@ pub const THEMES: &[ThemePreset] = &[
             "creature",
             "character",
             "oc",
-            "reference",
-            "sheet",
+            "fursona_ref",
+            "refsheet",
         ],
         exclude: &[
             "sunset",
@@ -505,21 +505,21 @@ fn translate_word(word: &str) -> Option<&'static str> {
         "фурри" | "антропоморф" | "антропоморфы" | "антро" => {
             "furry"
         }
-        "насекомое" | "насекомые" | "жук" | "жуки" | "бабочка" | "бабочки" => {
-            "insect"
-        }
+        "насекомое" | "насекомые" | "жук" | "жуки" => "insect",
+        "бабочка" | "бабочки" => "butterfly",
         "морской" | "морские" | "морская" | "океан" | "океана" | "подводный" | "подводные" => {
             "sea"
         }
         "природа" | "растение" | "растения" | "цветок" | "цветы" | "цветов" | "лист" | "листья" => {
             "botanical"
         }
-        "лес" | "леса" | "лесной" | "туман" | "тумана" | "ночь" | "ночной" | "ночная" => {
-            "forest"
-        }
-        "огонь" | "огня" | "пламя" | "вода" | "воды" | "снег" | "снега" | "лёд" | "лед" => {
-            "fire"
-        }
+        "лес" | "леса" | "лесной" => "forest",
+        "туман" | "тумана" | "туманный" => "fog",
+        "ночь" | "ночной" | "ночная" => "night",
+        "огонь" | "огня" | "пламя" => "fire",
+        "вода" | "воды" | "водный" => "water",
+        "снег" | "снега" | "снежный" => "snow",
+        "лёд" | "лед" | "ледяной" => "ice",
         "небо" | "неба" | "закат" | "заката" | "рассвет" | "рассвета" => {
             "sky"
         }
@@ -610,21 +610,17 @@ pub fn theme_match(
     if theme_index == 0 {
         return (0, tags.iter().take(4).cloned().collect());
     }
+    let _ = author;
     let hay_title = title.to_lowercase();
     let hay_tags: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
-    let hay_all = format!(
-        "{} {} {}",
-        hay_title,
-        hay_tags.join(" "),
-        author.to_lowercase()
-    );
+    // С4: имя автора не является доказательством сюжета (например, фамилия Fox).
+    let hay_all = format!("{} {}", hay_title, hay_tags.join(" "));
     let count_hits = |words: &[&str], hay: &str| -> usize {
         words
             .iter()
             .filter(|term| {
                 let term = term.to_lowercase();
-                hay.split(|c: char| !c.is_alphanumeric() && c != '-')
-                    .any(|w| w == term)
+                hay.split(|c: char| !c.is_alphanumeric()).any(|w| w == term)
             })
             .count()
     };
@@ -636,7 +632,7 @@ pub fn theme_match(
     let mut shown: Vec<String> = Vec::new();
     for (orig, low) in tags.iter().zip(hay_tags.iter()) {
         if theme.terms.iter().any(|t| {
-            low.split(|c: char| !c.is_alphanumeric() && c != '-')
+            low.split(|c: char| !c.is_alphanumeric())
                 .any(|w| w == t.to_lowercase())
         }) {
             shown.push(orig.clone());
@@ -644,9 +640,6 @@ pub fn theme_match(
         if shown.len() == 4 {
             break;
         }
-    }
-    if shown.is_empty() {
-        shown = tags.iter().take(3).cloned().collect();
     }
     (relevance, shown)
 }
@@ -783,6 +776,7 @@ pub struct ImageQuality {
     pub palette_coverage: f32,
     pub white_fraction: f32,
     pub colorful_share: f32,
+    pub dominant_share: f32,
 }
 
 pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> ImageQuality {
@@ -812,6 +806,7 @@ pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> 
     let mut colorful = 0u32;
     let mut target_hits = 0u32;
     let mut palette_hits = 0u32;
+    let mut bins: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut y = 0u32;
     while y < h {
         let mut x = 0u32;
@@ -822,6 +817,9 @@ pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> 
                 let (_, s, l) = rgb.to_hsl();
                 let lab = rgb.oklab();
                 pixels += 1;
+                let bin =
+                    ((p[0] as u32 >> 4) << 8) | ((p[1] as u32 >> 4) << 4) | (p[2] as u32 >> 4);
+                *bins.entry(bin).or_insert(0) += 1;
                 if l > 0.90 && s < 0.14 {
                     white += 1;
                 }
@@ -845,6 +843,8 @@ pub fn assess_image(img: &image::RgbaImage, target: &[Rgb], palette: &[Rgb]) -> 
         q.colorful_share = colorful as f32 / pixels as f32;
         q.target_coverage = target_hits as f32 / pixels as f32;
         q.palette_coverage = palette_hits as f32 / pixels as f32;
+        let dominant = bins.values().copied().max().unwrap_or(0);
+        q.dominant_share = dominant as f32 / pixels as f32;
     }
     q
 }
@@ -865,6 +865,10 @@ pub fn image_reject_reason(q: &ImageQuality, target: &[Rgb]) -> Option<&'static 
     }
     if q.white_fraction > 0.52 {
         return Some("белый фон или однотонная белая шкурка");
+    }
+    // С5: сплошная яркая заливка/почти однотонный фон — не референс окраса.
+    if q.dominant_share > 0.90 {
+        return Some("однотонная заливка или почти однотонный фон");
     }
     if target_is_colorful(target) {
         if q.colorful_share < 0.08 {
@@ -958,6 +962,7 @@ pub fn color_word(c: Rgb) -> &'static str {
 }
 
 /// До трёх разных цветовых слов из палитры + пользовательские ключевые слова.
+#[cfg(test)]
 pub fn build_query(colors: &[Rgb], keywords: &str) -> String {
     let mut words: Vec<&str> = Vec::new();
     for &c in colors {
@@ -1127,7 +1132,7 @@ pub fn fetch_openverse_page(
         })?;
     let status = r.status().as_u16();
     if status == 429 {
-        bail!("Openverse ограничил частоту запросов (анонимный лимит — 10 поисков в день).");
+        bail!("Openverse ограничил частоту запросов (анонимный лимит). Попробуйте позже.");
     }
     if status != 200 {
         bail!("Openverse вернул ошибку {status}. Попробуйте повторить позже.");
@@ -1169,10 +1174,19 @@ pub fn download_bytes(url: &str, max_bytes: u64, timeout_secs: u64) -> Result<Ve
     Ok(data)
 }
 
-/// Скачивает и декодирует превью для карточки результата.
+/// Скачивает и декодирует превью для карточки результата (таймаут 8 с, лимит памяти).
 pub fn download_thumbnail(url: &str) -> Result<image::DynamicImage> {
-    let data = download_bytes(url, 8 * 1024 * 1024, 15)?;
-    image::load_from_memory(&data).context("Не удалось распознать превью")
+    let data = download_bytes(url, 8 * 1024 * 1024, 8)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    let reader = image::ImageReader::new(std::io::Cursor::new(&data));
+    let mut reader = reader
+        .with_guessed_format()
+        .context("Не удалось распознать превью")?;
+    reader.limits(limits);
+    reader.decode().context("Не удалось распознать превью")
 }
 
 fn lab(c: Rgb) -> [f32; 3] {
@@ -1211,10 +1225,10 @@ pub fn score_match(target: &[Rgb], candidate: &[Rgb]) -> u8 {
 }
 
 /// URL поиска Pinterest для открытия в браузере (без скрапинга и API-ключей).
-pub fn pinterest_search_url(colors: &[Rgb], keywords: &str) -> String {
+pub fn pinterest_search_url(colors: &[Rgb], keywords: &str, theme_index: usize) -> String {
     format!(
         "https://www.pinterest.com/search/pins/?q={}",
-        encode_query(&build_query(colors, keywords))
+        encode_query(&build_search_query(colors, keywords, theme_index, true))
     )
 }
 
@@ -1223,17 +1237,19 @@ pub fn pinterest_search_url(colors: &[Rgb], keywords: &str) -> String {
 // Токен хранится локально в %APPDATA%\ArronaxColour\pinterest-token.txt и не попадает в git/логи.
 // ---------------------------------------------------------------------------
 
-pub fn pinterest_token_path() -> PathBuf {
+pub fn pinterest_token_path() -> Option<PathBuf> {
     let base = std::env::var_os("ARRONAX_APPDATA")
         .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("ArronaxColour");
-    base.join("pinterest-token.txt")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    if !base.is_absolute() {
+        return None;
+    }
+    Some(base.join("ArronaxColour").join("pinterest-token.txt"))
 }
 
 pub fn load_pinterest_token() -> Option<String> {
-    std::fs::read_to_string(pinterest_token_path())
+    std::fs::read_to_string(pinterest_token_path()?)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1246,16 +1262,24 @@ pub fn save_pinterest_token(token: &str) -> Result<()> {
         !token.chars().any(char::is_whitespace),
         "Токен Pinterest не должен содержать пробелы"
     );
-    let path = pinterest_token_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).context("Не удалось создать папку настроек")?;
-    }
+    let path = pinterest_token_path().context("Не удалось определить папку настроек (APPDATA)")?;
+    let parent = path.parent().context("Некорректный путь настроек")?;
+    std::fs::create_dir_all(parent).context("Не удалось создать папку настроек")?;
     std::fs::write(&path, token).context("Не удалось сохранить токен Pinterest")?;
     Ok(())
 }
 
-pub fn clear_pinterest_token() {
-    let _ = std::fs::remove_file(pinterest_token_path());
+/// Удаляет файл токена. Отсутствие файла считается успехом,
+/// но реальная ошибка удаления возвращается вызывающему коду.
+pub fn clear_pinterest_token() -> Result<()> {
+    let Some(path) = pinterest_token_path() else {
+        return Ok(());
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("Не удалось удалить файл токена Pinterest"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1344,7 +1368,7 @@ pub fn parse_pinterest_page(body: &str) -> Result<(Vec<SearchHit>, u64, Option<S
             id: id.clone(),
             title,
             author: "Автор Pinterest".to_string(),
-            license: "Pinterest API".to_string(),
+            license: "Условия Pinterest — проверьте источник".to_string(),
             license_url: String::new(),
             source: "Pinterest".to_string(),
             landing_url: landing.clone(),
@@ -1510,11 +1534,11 @@ fn parse_commons_page(body: &str) -> Result<ParsedCommons> {
             gcmcontinue: None,
         });
     };
-    let mut pages: Vec<CommonsPage> = q.pages.into_values().collect();
-    pages.sort_by_key(|p| p.index);
+    let mut pages: Vec<(String, CommonsPage)> = q.pages.into_iter().collect();
+    pages.sort_by_key(|(_, p)| p.index);
     let total = pages.len() as u64;
     let mut hits = Vec::new();
-    for page in pages {
+    for (page_id, page) in pages {
         let Some(info) = page.imageinfo.into_iter().next() else {
             continue;
         };
@@ -1564,7 +1588,7 @@ fn parse_commons_page(body: &str) -> Result<ParsedCommons> {
             shorten(&author_raw, 80)
         };
         let license = if license.is_empty() {
-            "Wikimedia Commons (свободная лицензия)".to_string()
+            "Лицензия не указана — проверьте источник".to_string()
         } else {
             license
         };
@@ -1586,7 +1610,7 @@ fn parse_commons_page(body: &str) -> Result<ParsedCommons> {
         }
         let license_url = meta_value(&info.extmetadata, "LicenseUrl");
         hits.push(SearchHit {
-            id: format!("commons-{}", title),
+            id: format!("commons-{page_id}"),
             title,
             author,
             license,
@@ -1709,26 +1733,28 @@ fn fetch_wikimedia_first(
     theme_index: usize,
 ) -> Result<FetchOutcome> {
     let theme = theme_by_index(theme_index);
-    // Сначала быстрая тематическая категория Wikimedia Commons: она не зависит
-    // от перегруженного поискового индекса и сразу отдаёт курсор gcmcontinue.
-    if let Some(cat) = commons_category_for(theme.id) {
-        if let Ok((hits, total, next_cont)) = fetch_commons_category(cat, None) {
-            if !hits.is_empty() {
-                let next = next_cont.map(|cont| SearchCursor::WikimediaCategory {
-                    category: cat.to_string(),
-                    cont,
-                });
-                return Ok(FetchOutcome {
-                    hits,
-                    total,
-                    provider: "Wikimedia Commons".to_string(),
-                    note: None,
-                    next,
-                });
+    let kw = normalize_keywords(keywords);
+    // С2: при уточняющих ключевых словах сначала ищем по ним, а не по общей категории.
+    // Категория остаётся быстрым резервом при пустых ключевых словах или после поиска.
+    if kw.is_empty() {
+        if let Some(cat) = commons_category_for(theme.id) {
+            if let Ok((hits, total, next_cont)) = fetch_commons_category(cat, None) {
+                if !hits.is_empty() {
+                    let next = next_cont.map(|cont| SearchCursor::WikimediaCategory {
+                        category: cat.to_string(),
+                        cont,
+                    });
+                    return Ok(FetchOutcome {
+                        hits,
+                        total,
+                        provider: "Wikimedia Commons".to_string(),
+                        note: None,
+                        next,
+                    });
+                }
             }
         }
     }
-    let kw = normalize_keywords(keywords);
     let join = |base: &str| {
         let mut q = base.to_string();
         if !kw.is_empty() {
@@ -1789,6 +1815,26 @@ fn fetch_wikimedia_first(
             Err(e) => last_err = Some(e),
         }
     }
+    if let Some(cat) = commons_category_for(theme.id) {
+        if let Ok((hits, total, next_cont)) = fetch_commons_category(cat, None) {
+            if !hits.is_empty() {
+                let next = next_cont.map(|cont| SearchCursor::WikimediaCategory {
+                    category: cat.to_string(),
+                    cont,
+                });
+                return Ok(FetchOutcome {
+                    hits,
+                    total,
+                    provider: "Wikimedia Commons".to_string(),
+                    note: Some(
+                        "Поиск по уточняющим словам не дал результатов — показана тематическая категория Wikimedia Commons."
+                            .into(),
+                    ),
+                    next,
+                });
+            }
+        }
+    }
     if let Some(e) = last_err {
         Err(e)
     } else {
@@ -1825,13 +1871,16 @@ pub fn fetch_first_page(
                 )),
                 next: wm.next,
             }),
-            _ => Ok(FetchOutcome {
+            Ok(_) => Ok(FetchOutcome {
                 hits: Vec::new(),
                 total,
                 provider: "Openverse".to_string(),
                 note: None,
                 next: None,
             }),
+            Err(we) => Err(anyhow::anyhow!(
+                "Openverse не дал результатов (совпадений: {total}); резерв Wikimedia Commons: {we:#}"
+            )),
         },
         Err(e) if e.to_string().contains("ограничил частоту") => {
             match fetch_wikimedia_first(colors, keywords, theme_index) {
@@ -1840,7 +1889,7 @@ pub fn fetch_first_page(
                     total: wm.total,
                     provider: "Wikimedia Commons".to_string(),
                     note: Some(
-                        "Openverse исчерпал анонимный дневной лимит запросов — показан резерв Wikimedia Commons; попробуйте Openverse завтра или получите ключ API."
+                        "Openverse ограничил частоту запросов (анонимный лимит) — показан резерв Wikimedia Commons; попробуйте позже или получите ключ API."
                             .to_string(),
                     ),
                     next: wm.next,
@@ -1939,8 +1988,9 @@ pub fn fetch_pinterest_page(
     if token.is_empty() {
         bail!("Не задан токен Pinterest API");
     }
+    // С1: /v5/search/pins ищет пины аккаунта; page_size в спецификации не указан.
     let mut url = format!(
-        "https://api.pinterest.com/v5/search/pins?query={}&page_size=16",
+        "https://api.pinterest.com/v5/search/pins?query={}",
         encode_query(&build_search_query(colors, keywords, theme_index, true))
     );
     if let Some(b) = bookmark.filter(|b| !b.is_empty()) {
@@ -1953,9 +2003,12 @@ pub fn fetch_pinterest_page(
         .call()
         .map_err(|_| anyhow::anyhow!("Pinterest API не ответил вовремя. Проверьте интернет."))?;
     let status = r.status().as_u16();
-    if status == 401 || status == 403 {
+    if status == 401 {
+        bail!("Pinterest отклонил токен (ошибка 401). Проверьте токен и срок его действия.");
+    }
+    if status == 403 {
         bail!(
-            "Pinterest отклонил токен (ошибка {status}). Проверьте токен и право pins:read в приложении Pinterest."
+            "Pinterest запретил доступ (ошибка 403). У приложения может не быть права pins:read или доступа к поиску пинов аккаунта."
         );
     }
     if status == 429 {
@@ -2022,7 +2075,7 @@ mod tests {
         let url = search_url(&cs, "лес", 0, 12);
         assert!(url.contains("q=red+green+blue+forest"));
         assert!(url.contains("license_type=commercial,modification"));
-        let pin = pinterest_search_url(&cs, "");
+        let pin = pinterest_search_url(&cs, "", 0);
         assert!(pin.starts_with("https://www.pinterest.com/search/pins/?q=red+green+blue"));
     }
 
@@ -2194,7 +2247,7 @@ mod tests {
         assert_eq!(hit.thumbnail_url, "https://i.pinimg.com/600.jpg");
         assert_eq!(hit.landing_url, "https://www.pinterest.com/pin/123456789/");
         assert_eq!(hit.source, "Pinterest");
-        assert_eq!(hit.license, "Pinterest API");
+        assert_eq!(hit.license, "Условия Pinterest — проверьте источник");
     }
 
     #[test]
@@ -2370,5 +2423,60 @@ mod tests {
         assert!(s_close > s_far);
         assert_eq!(score_match(&target, &[]), 1);
         assert!(palette_distance(&target, &target) < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn dictionary_keeps_water_ice_fog_night_and_butterfly() {
+        let kw = normalize_keywords("вода снег лёд туман ночь бабочка огонь");
+        for expected in ["water", "snow", "ice", "fog", "night", "butterfly", "fire"] {
+            assert!(
+                kw.split_whitespace().any(|w| w == expected),
+                "нет {expected} в {kw}"
+            );
+        }
+    }
+
+    #[test]
+    fn solid_color_fill_is_rejected_even_if_it_matches_palette() {
+        let red = Rgb::new(230, 30, 40);
+        let img = image::RgbaImage::from_pixel(320, 240, image::Rgba([230, 30, 40, 255]));
+        let q = assess_image(&img, &[red], &[red]);
+        assert!(q.dominant_share > 0.9);
+        assert!(image_reject_reason(&q, &[red]).is_some());
+    }
+
+    #[test]
+    fn author_name_is_not_theme_evidence_and_tags_are_not_invented() {
+        let (score, shown) = theme_match(1, "Portrait of a lady", &[], "Fox");
+        assert_eq!(score, 0);
+        assert!(shown.is_empty());
+        let (score2, _) = theme_match(1, "Animal character art", &[], "Ann");
+        assert!(score2 > 0);
+    }
+
+    #[test]
+    fn blank_commons_license_is_not_called_free() {
+        let body = r#"{"query":{"pages":{"42":{"index":1,"title":"File:Unknown.jpg","imageinfo":[{"url":"https://upload.wikimedia.org/a.jpg","thumburl":"https://upload.wikimedia.org/a_thumb.jpg","descriptionurl":"https://commons.wikimedia.org/wiki/File:Unknown.jpg","mime":"image/jpeg","extmetadata":{}}]}}}}"#;
+        let page = parse_commons_page(body).unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].id, "commons-42");
+        assert_eq!(
+            page.hits[0].license,
+            "Лицензия не указана — проверьте источник"
+        );
+    }
+
+    #[test]
+    fn browser_pinterest_url_uses_selected_theme() {
+        let furry = THEMES.iter().position(|t| t.id == "furry").unwrap();
+        let url = pinterest_search_url(&[Rgb::new(255, 120, 40)], "", furry);
+        assert!(url.contains("furry"), "{url}");
+        let url2 = pinterest_search_url(&[], "", furry);
+        assert!(url2.contains("furry"), "{url2}");
     }
 }
