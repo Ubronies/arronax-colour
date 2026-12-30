@@ -20,6 +20,11 @@ const FURRY_GALLERY: &str = "Furry in art";
 const COMMONS_PROVIDER: &str = "Wikimedia Commons";
 pub const FURBOORU_PROVIDER: &str = "Furbooru";
 const FURBOORU_CDN: &str = "https://furrycdn.org/img/";
+pub const E621_PROVIDER: &str = "e621";
+const E621_CDN: &str = "https://static1.e621.net/";
+pub const DERPI_PROVIDER: &str = "Derpibooru";
+const DERPI_CDN: &str = "https://derpicdn.net/";
+pub const GALLERY_PROVIDERS: &str = "Furbooru · e621 · Derpibooru";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -762,6 +767,50 @@ pub fn uses_furbooru(theme_index: usize) -> bool {
     matches!(theme_by_index(theme_index).id, "furry" | "dragons")
 }
 
+pub fn is_gallery_source(source: &str) -> bool {
+    matches!(source, FURBOORU_PROVIDER | E621_PROVIDER | DERPI_PROVIDER)
+}
+
+/// Пользовательские теги поиска: через запятую или пробел, русские слова переводятся,
+/// регистр и повторяющиеся теги убираются.
+pub fn parse_tags(text: &str) -> Vec<String> {
+    normalize_keywords(text)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn normalized_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .replace(['_', '-'], " ")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Все ли теги встречаются в названии или тегах работы.
+pub fn hit_matches_tags(hit: &SearchHit, tags: &[String]) -> bool {
+    if tags.is_empty() {
+        return true;
+    }
+    let mut meta = normalized_words(&hit.title);
+    for tag in &hit.tags {
+        meta.extend(normalized_words(tag));
+    }
+    tags.iter().all(|tag| {
+        let words = normalized_words(tag);
+        !words.is_empty()
+            && words.iter().all(|w| {
+                meta.iter().any(|m| {
+                    m == w
+                        || m.strip_suffix('s') == Some(w.as_str())
+                        || w.strip_suffix('s') == Some(m.as_str())
+                })
+            })
+    })
+}
+
 pub fn uses_inaturalist(theme_index: usize) -> bool {
     matches!(theme_by_index(theme_index).id, "insects" | "sea")
 }
@@ -811,8 +860,11 @@ fn dragon_illustration(hit: &SearchHit) -> bool {
     {
         return false;
     }
-    if hit.source == FURBOORU_PROVIDER {
-        return hit.tags.iter().any(|tag| tag == "dragon");
+    if is_gallery_source(&hit.source) {
+        return hit.tags.iter().any(|tag| {
+            let tag = tag.to_lowercase();
+            tag == "dragon" || tag == "dragons" || tag.starts_with("dragon ") || tag == "dragoness"
+        });
     }
     let subject = ["dragon", "dragons", "wyvern", "wyverns", "wyrm", "wyrms"];
     let illustration = [
@@ -836,7 +888,7 @@ fn dragon_illustration(hit: &SearchHit) -> bool {
 }
 
 pub fn is_furry_gallery_hit(hit: &SearchHit) -> bool {
-    hit.source == FURBOORU_PROVIDER
+    is_gallery_source(&hit.source)
         || (hit.source == COMMONS_PROVIDER && hit.tags.iter().any(|tag| tag == FURRY_GALLERY))
 }
 
@@ -1168,10 +1220,21 @@ fn target_is_colorful(target: &[Rgb]) -> bool {
 }
 
 /// Отбрасывает технически слабые превью и изображения мимо палитры.
+#[cfg(test)]
 pub fn image_reject_reason(
     q: &ImageQuality,
     target: &[Rgb],
     from_furry_gallery: bool,
+) -> Option<&'static str> {
+    image_reject_reason_with_threshold(q, target, from_furry_gallery, 40)
+}
+
+/// То же, но с пользовательским порогом схожести палитры (0..=95 %).
+pub fn image_reject_reason_with_threshold(
+    q: &ImageQuality,
+    target: &[Rgb],
+    from_furry_gallery: bool,
+    min_score: u8,
 ) -> Option<&'static str> {
     if q.width < 160 || q.height < 160 || (q.width as u64 * q.height as u64) < 50_000 {
         return Some("слишком маленькая картинка (похоже на иконку)");
@@ -1184,12 +1247,7 @@ pub fn image_reject_reason(
     if q.missing_required {
         return Some("нет обязательного оттенка");
     }
-    let minimum = match q.balance {
-        -1 => 32,
-        1 => 50,
-        _ => 40,
-    };
-    if !target.is_empty() && (q.match_score < minimum || q.matching_colors < needed) {
+    if !target.is_empty() && (q.match_score < min_score || q.matching_colors < needed) {
         return Some("слабое совпадение с палитрой");
     }
     if !from_furry_gallery && q.white_fraction > 0.52 {
@@ -1718,6 +1776,7 @@ const COMMONS_API: &str = "https://commons.wikimedia.org/w/api.php";
 pub enum SearchCursor {
     Openverse { page: usize },
     Furbooru { page: usize, mode: ColorMode },
+    Gallery { page: usize, mode: ColorMode },
     Inaturalist { page: usize },
     WikimediaSearch { query: String, offset: usize },
     WikimediaCategory { category: String, cont: String },
@@ -1759,10 +1818,16 @@ fn furbooru_bytes(url: &str, limit: u64, timeout_secs: u64) -> Result<Vec<u8>> {
             "Furbooru просит повторить запрос позже"
         );
     }
-    let response = agent(timeout_secs)
-        .get(url)
-        .call()
-        .context("Нет связи с Furbooru")?;
+    let response = match agent(timeout_secs).get(url).call() {
+        Ok(response) => response,
+        Err(_) => {
+            std::thread::sleep(Duration::from_millis(350));
+            agent(timeout_secs)
+                .get(url)
+                .call()
+                .context("Нет связи с источником")?
+        }
+    };
     let status = response.status().as_u16();
     let header = |name| {
         response
@@ -1959,6 +2024,427 @@ fn fetch_furbooru(
             page: page + 1,
             mode,
         }),
+    })
+}
+
+#[derive(Deserialize)]
+struct E621Post {
+    id: u64,
+    #[serde(default)]
+    rating: String,
+    #[serde(default)]
+    files: E621Files,
+    #[serde(default)]
+    tags: E621Tags,
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default)]
+    uploader_name: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct E621Files {
+    #[serde(default)]
+    original: E621File,
+    #[serde(default)]
+    sample: E621File,
+    #[serde(default)]
+    preview: E621File,
+}
+
+#[derive(Deserialize, Default)]
+struct E621File {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    jpg: Option<String>,
+    #[serde(default)]
+    webp: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum E621Tags {
+    List(Vec<String>),
+    Groups(E621TagGroups),
+}
+
+impl Default for E621Tags {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct E621TagGroups {
+    #[serde(default)]
+    artist: Vec<String>,
+    #[serde(default)]
+    character: Vec<String>,
+    #[serde(default)]
+    species: Vec<String>,
+    #[serde(default)]
+    general: Vec<String>,
+    #[serde(default)]
+    meta: Vec<String>,
+    #[serde(default)]
+    copyright: Vec<String>,
+}
+
+impl E621Post {
+    fn into_hit(self) -> Option<SearchHit> {
+        if self.rating != "s" {
+            return None;
+        }
+        let (entries, artists, characters): (Vec<String>, Vec<String>, Vec<String>) =
+            match self.tags {
+                E621Tags::List(list) => (list.clone(), Vec::new(), Vec::new()),
+                E621Tags::Groups(g) => (
+                    g.artist
+                        .iter()
+                        .chain(g.character.iter())
+                        .chain(g.species.iter())
+                        .chain(g.general.iter())
+                        .chain(g.meta.iter())
+                        .chain(g.copyright.iter())
+                        .cloned()
+                        .collect(),
+                    g.artist,
+                    g.character,
+                ),
+            };
+        let tags: Vec<String> = entries.iter().map(|tag| tag.replace('_', " ")).collect();
+        let has = |name: &str| tags.iter().any(|tag| tag == name);
+        if has("ai generated")
+            || has("sketch")
+            || has("unfinished")
+            || has("meme")
+            || has("young")
+            || has("cub")
+        {
+            return None;
+        }
+        let cdn_url = |url: &Option<String>| {
+            url.as_deref()
+                .filter(|u| {
+                    u.starts_with(E621_CDN)
+                        && (u.ends_with(".jpg") || u.ends_with(".png") || u.ends_with(".webp"))
+                })
+                .map(str::to_owned)
+        };
+        let image_url = cdn_url(&self.files.sample.webp)
+            .or_else(|| cdn_url(&self.files.sample.jpg))
+            .or_else(|| cdn_url(&self.files.sample.url))
+            .or_else(|| cdn_url(&self.files.original.url))?;
+        let thumbnail_url = cdn_url(&self.files.preview.webp)
+            .or_else(|| cdn_url(&self.files.preview.jpg))
+            .or_else(|| Some(image_url.clone()))?;
+        let author = if !artists.is_empty() {
+            artists.join(", ")
+        } else {
+            self.uploader_name
+                .clone()
+                .unwrap_or_else(|| "Неизвестный автор".to_string())
+        };
+        let title = if let Some(name) = characters.first() {
+            shorten(&name.replace('_', " "), 64)
+        } else {
+            format!("Иллюстрация e621 №{}", self.id)
+        };
+        let landing = self
+            .sources
+            .iter()
+            .find(|url| url.starts_with("https://"))
+            .cloned()
+            .unwrap_or_else(|| format!("https://e621.net/posts/{}", self.id));
+        Some(SearchHit {
+            id: format!("e621-{}", self.id),
+            attribution: format!(
+                "«{title}» — {author}. Оригинал: {landing}. e621: https://e621.net/posts/{}",
+                self.id
+            ),
+            title,
+            author,
+            license: "Проверьте права у автора".to_owned(),
+            license_url: String::new(),
+            source: E621_PROVIDER.to_owned(),
+            landing_url: landing,
+            image_url,
+            thumbnail_url,
+            score: 0,
+            palette: Vec::new(),
+            tags,
+            theme: String::new(),
+            theme_score: 0,
+            rank_score: 0,
+        })
+    }
+}
+
+fn e621_query(keywords: &str, theme_index: usize) -> String {
+    let subject = if is_furry_theme(theme_index) {
+        "anthro"
+    } else {
+        "dragon"
+    };
+    let mut query = format!("rating:s score:>=20 order:score {subject}");
+    for word in normalize_keywords(keywords)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(4)
+    {
+        query.push(' ');
+        query.push_str(word);
+    }
+    query
+}
+
+fn fetch_e621(keywords: &str, page: usize, theme_index: usize) -> Result<(Vec<SearchHit>, bool)> {
+    const PAGE_SIZE: usize = 24;
+    let url = format!(
+        "https://e621.net/posts.json?tags={}&limit={PAGE_SIZE}&page={page}",
+        encode_query(&e621_query(keywords, theme_index))
+    );
+    let body = furbooru_bytes(&url, MAX_RESPONSE, 8)?;
+    let posts: Vec<E621Post> =
+        serde_json::from_slice(&body).context("Не удалось разобрать ответ e621")?;
+    let more = posts.len() >= PAGE_SIZE;
+    Ok((
+        posts.into_iter().filter_map(E621Post::into_hit).collect(),
+        more,
+    ))
+}
+
+#[derive(Deserialize)]
+struct DerpiPage {
+    #[serde(default)]
+    total: u64,
+    #[serde(default)]
+    images: Vec<DerpiImage>,
+}
+
+#[derive(Deserialize)]
+struct DerpiImage {
+    id: u64,
+    #[serde(default)]
+    score: i32,
+    #[serde(default)]
+    hidden_from_users: bool,
+    #[serde(default)]
+    mime_type: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    source_urls: Vec<String>,
+    #[serde(default)]
+    representations: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    uploader: Option<String>,
+}
+
+impl DerpiImage {
+    fn into_hit(self, subject: &str) -> Option<SearchHit> {
+        let tags = self.tags;
+        if self.hidden_from_users
+            || self.score < 20
+            || !matches!(
+                self.mime_type.as_str(),
+                "image/jpeg" | "image/png" | "image/webp"
+            )
+            || !tags.iter().any(|tag| tag == "safe")
+            || !tags.iter().any(|tag| tag == subject)
+            || tags.iter().any(|tag| {
+                matches!(
+                    tag.as_str(),
+                    "suggestive"
+                        | "questionable"
+                        | "explicit"
+                        | "nudity"
+                        | "partial nudity"
+                        | "sexualized"
+                        | "fetish"
+                        | "sketch"
+                        | "ai generated"
+                        | "ai_generated"
+                )
+            })
+        {
+            return None;
+        }
+        let image = |kind: &str| {
+            self.representations
+                .get(kind)
+                .filter(|url| url.starts_with(DERPI_CDN) && url.starts_with("https://"))
+                .cloned()
+        };
+        let image_url = image("full").or_else(|| image("large"))?;
+        let thumbnail_url = image("thumb")
+            .or_else(|| image("small"))
+            .or_else(|| image("medium"))
+            .unwrap_or_else(|| image_url.clone());
+        let mut names = tags.iter().filter_map(|tag| tag.strip_prefix("artist:"));
+        let author = names.next().map(str::to_owned).unwrap_or_else(|| {
+            self.uploader
+                .clone()
+                .unwrap_or_else(|| "Неизвестный автор".to_string())
+        });
+        let title = tags
+            .iter()
+            .find_map(|tag| tag.strip_prefix("oc:"))
+            .map(|name| shorten(name, 64))
+            .unwrap_or_else(|| format!("Иллюстрация Derpibooru №{}", self.id));
+        let page_url = format!("https://derpibooru.org/images/{}", self.id);
+        let landing = self
+            .source_urls
+            .into_iter()
+            .find(|url| url.starts_with("https://"))
+            .unwrap_or_else(|| page_url.clone());
+        let display_tags: Vec<String> = tags
+            .iter()
+            .filter(|tag| !tag.starts_with("artist:"))
+            .take(24)
+            .cloned()
+            .collect();
+        Some(SearchHit {
+            id: format!("derpi-{}", self.id),
+            attribution: format!(
+                "«{title}» — {author}. Оригинал: {landing}. Derpibooru: {page_url}"
+            ),
+            title,
+            author,
+            license: "Проверьте права у автора".to_owned(),
+            license_url: String::new(),
+            source: DERPI_PROVIDER.to_owned(),
+            landing_url: landing,
+            image_url,
+            thumbnail_url,
+            score: 0,
+            palette: Vec::new(),
+            tags: display_tags,
+            theme: String::new(),
+            theme_score: 0,
+            rank_score: 0,
+        })
+    }
+}
+
+fn derpi_query(keywords: &str, theme_index: usize) -> String {
+    let subject = if is_furry_theme(theme_index) {
+        "anthro"
+    } else {
+        "dragon"
+    };
+    let mut query = format!("{subject} AND safe AND score.gt:20");
+    for word in normalize_keywords(keywords)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(4)
+    {
+        query.push_str(&format!(" AND {word}"));
+    }
+    query
+}
+
+fn fetch_derpi(keywords: &str, page: usize, theme_index: usize) -> Result<(Vec<SearchHit>, bool)> {
+    const PAGE_SIZE: usize = 24;
+    let subject = if is_furry_theme(theme_index) {
+        "anthro"
+    } else {
+        "dragon"
+    };
+    let url = format!(
+        "https://derpibooru.org/api/v1/json/search/images?q={}&per_page={PAGE_SIZE}&page={page}&sf=score&sd=desc",
+        encode_query(&derpi_query(keywords, theme_index))
+    );
+    let body = furbooru_bytes(&url, MAX_RESPONSE, 8)?;
+    let result: DerpiPage =
+        serde_json::from_slice(&body).context("Не удалось разобрать ответ Derpibooru")?;
+    let more = !result.images.is_empty() && result.total > page.saturating_mul(PAGE_SIZE) as u64;
+    Ok((
+        result
+            .images
+            .into_iter()
+            .filter_map(|image| image.into_hit(subject))
+            .collect(),
+        more,
+    ))
+}
+
+/// Собирает одну порцию из галерей Furbooru, e621 и Derpibooru.
+fn fetch_gallery_page(
+    keywords: &str,
+    page: usize,
+    mode: ColorMode,
+    theme_index: usize,
+) -> Result<FetchOutcome> {
+    let (furbooru, e621, derpi) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            fetch_furbooru(keywords, page, mode, theme_index).map(|o| (o.hits, o.next.is_some()))
+        });
+        let b = scope.spawn(|| fetch_e621(keywords, page, theme_index));
+        let c = scope.spawn(|| fetch_derpi(keywords, page, theme_index));
+        (
+            a.join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Furbooru: сбой потока"))),
+            b.join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("e621: сбой потока"))),
+            c.join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Derpibooru: сбой потока"))),
+        )
+    });
+    let mut lists: Vec<std::collections::VecDeque<SearchHit>> = Vec::new();
+    let mut total = 0u64;
+    let mut more = false;
+    let mut providers = Vec::new();
+    let mut errors = Vec::new();
+    for (name, result) in [
+        (FURBOORU_PROVIDER, furbooru),
+        (E621_PROVIDER, e621),
+        (DERPI_PROVIDER, derpi),
+    ] {
+        match result {
+            Ok((list, has_more)) => {
+                if !list.is_empty() {
+                    providers.push(name);
+                }
+                total = total.saturating_add(list.len() as u64);
+                more |= has_more;
+                lists.push(list.into());
+            }
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    // Чередуем источники, чтобы при лимите на проверку превью ни один сайт не вытеснял остальные.
+    let mut hits = Vec::new();
+    loop {
+        let mut added = false;
+        for list in &mut lists {
+            if let Some(hit) = list.pop_front() {
+                hits.push(hit);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let provider = if providers.is_empty() {
+        GALLERY_PROVIDERS.to_string()
+    } else {
+        providers.join(" · ")
+    };
+    let note = (!errors.is_empty())
+        .then(|| format!("Часть источников недоступна ({}).", errors.join("; ")));
+    let next = (more && !hits.is_empty()).then_some(SearchCursor::Gallery {
+        page: page + 1,
+        mode,
+    });
+    Ok(FetchOutcome {
+        hits,
+        total,
+        provider,
+        note,
+        next,
     })
 }
 
@@ -2458,18 +2944,20 @@ pub fn fetch_first_page(
         return inaturalist::fetch(keywords, 1, theme_by_index(theme_index).id == "sea");
     }
     if uses_furbooru(theme_index) {
-        let note = match fetch_furbooru(keywords, 1, mode, theme_index) {
+        let note = match fetch_gallery_page(keywords, 1, mode, theme_index) {
             Ok(page) if !page.hits.is_empty() || page.next.is_some() => return Ok(page),
-            Ok(_) => "В Furbooru ничего не найдено. Проверили резерв Wikimedia Commons.",
-            Err(_) => "Furbooru недоступен. Проверили резерв Wikimedia Commons.",
+            Ok(page) => page
+                .note
+                .unwrap_or_else(|| "В галереях Furbooru, e621 и Derpibooru ничего не найдено. Проверили резерв Wikimedia Commons.".to_string()),
+            Err(_) => "Галереи Furbooru, e621 и Derpibooru недоступны. Проверили резерв Wikimedia Commons.".to_string(),
         };
         let mut reserve = if is_furry_theme(theme_index) {
             fetch_furry_gallery(keywords, theme_index, None, is_current)
         } else {
             fetch_wikimedia_first(colors, keywords, theme_index, is_current)
         }
-        .with_context(|| note)?;
-        reserve.note = Some(note.to_owned());
+        .with_context(|| note.clone())?;
+        reserve.note = Some(format!("{note} [резерв]"));
         return Ok(reserve);
     }
     let reason = match fetch_openverse_page(colors, keywords, theme_index, 1) {
@@ -2511,6 +2999,9 @@ pub fn fetch_next_page(
     match cursor {
         SearchCursor::Inaturalist { page } => inaturalist::fetch(keywords, *page, theme_by_index(theme_index).id == "sea"),
         SearchCursor::Furbooru { page, mode } => fetch_furbooru(keywords, *page, *mode, theme_index),
+        SearchCursor::Gallery { page, mode } => {
+            fetch_gallery_page(keywords, *page, *mode, theme_index)
+        }
         SearchCursor::Openverse { page } => match fetch_openverse_page(colors, keywords, theme_index, *page) {
             Ok((hits, total, more)) => Ok(FetchOutcome {
                 hits,
@@ -3443,5 +3934,76 @@ mod audit_tests {
         assert!(url.contains("furry"), "{url}");
         let url2 = pinterest_search_url(&[], "", furry);
         assert!(url2.contains("furry"), "{url2}");
+    }
+
+    #[test]
+    fn tags_are_normalized_and_all_required_for_a_hit() {
+        assert_eq!(
+            parse_tags("Дракон, red_fur  RED"),
+            vec!["dragon", "red_fur", "red"]
+        );
+        let body = r#"{"id":7,"score":63,"mime_type":"image/png",
+            "tags":["safe","anthro","artist:example","oc:test character","red fur"],
+            "source_urls":["https://example.com/art/7"],
+            "representations":{"full":"https://furrycdn.org/img/view/7.png",
+              "medium":"https://furrycdn.org/img/7/medium.png"}}"#;
+        let hit = serde_json::from_str::<FurbooruImage>(body)
+            .unwrap()
+            .into_hit("anthro")
+            .unwrap();
+        assert!(hit_matches_tags(&hit, &parse_tags("safe, red fur")));
+        assert!(hit_matches_tags(&hit, &parse_tags("red_fur")));
+        assert!(!hit_matches_tags(&hit, &parse_tags("red, blue")));
+        assert!(!hit_matches_tags(&hit, &parse_tags("dragon")));
+    }
+
+    #[test]
+    fn e621_keeps_only_safe_posts_with_catalog_cdn() {
+        let json = r#"{"id":42,"rating":"s",
+            "files":{"original":{"url":"https://static1.e621.net/data/a.png"},
+                     "sample":{"jpg":"https://static1.e621.net/data/s.jpg"},
+                     "preview":{"webp":"https://static1.e621.net/data/preview/p.webp"}},
+            "tags":["dragon","anthro","detailed background"],
+            "sources":["https://example.com/art/42"],
+            "uploader_name":"uploader"}"#;
+        let parse = |text: &str| serde_json::from_str::<E621Post>(text).unwrap().into_hit();
+        let hit = parse(json).unwrap();
+        assert_eq!(hit.source, E621_PROVIDER);
+        assert_eq!(
+            hit.thumbnail_url,
+            "https://static1.e621.net/data/preview/p.webp"
+        );
+        assert_eq!(hit.image_url, "https://static1.e621.net/data/s.jpg");
+        assert_eq!(hit.landing_url, "https://example.com/art/42");
+        assert!(parse(&json.replace("\"s\"", "\"q\"")).is_none());
+        assert!(parse(&json.replace("static1.e621.net", "evil.example")).is_none());
+        assert!(parse(&json.replace("detailed background", "ai generated")).is_none());
+        assert!(e621_query("red fox", 3).contains("rating:s"));
+        assert!(e621_query("", 8).starts_with("rating:s score:>=20 order:score anthro"));
+    }
+
+    #[test]
+    fn derpibooru_keeps_only_safe_images_with_catalog_cdn() {
+        let json = r#"{"id":42,"score":120,"mime_type":"image/png",
+            "tags":["safe","dragon","artist:someone","oc:spark"],
+            "uploader":"uploader",
+            "source_urls":["https://example.com/art/42"],
+            "representations":{"full":"https://derpicdn.net/img/42.png",
+              "thumb":"https://derpicdn.net/img/42/thumb.png"}}"#;
+        let parse = |text: &str| {
+            serde_json::from_str::<DerpiImage>(text)
+                .unwrap()
+                .into_hit("dragon")
+        };
+        let hit = parse(json).unwrap();
+        assert_eq!(hit.source, DERPI_PROVIDER);
+        assert_eq!(hit.author, "someone");
+        assert_eq!(hit.title, "spark");
+        assert_eq!(hit.thumbnail_url, "https://derpicdn.net/img/42/thumb.png");
+        assert!(parse(&json.replace("safe", "explicit")).is_none());
+        assert!(parse(&json.replace("derpicdn.net", "evil.example")).is_none());
+        assert!(parse(&json.replace("dragon", "pony")).is_none());
+        assert!(derpi_query("", 3).starts_with("dragon AND safe"));
+        assert!(derpi_query("red fox", 8).contains("AND red AND fox"));
     }
 }

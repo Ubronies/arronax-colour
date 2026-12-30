@@ -101,7 +101,7 @@ fn setup_sphere(ui: &AppWindow) {
                     return None;
                 };
                 match handle.as_raw() {
-                    RawWindowHandle::Win32(owner) => Some(owner.hwnd.get() as isize),
+                    RawWindowHandle::Win32(owner) => Some(owner.hwnd.get()),
                     _ => None,
                 }
             });
@@ -955,6 +955,8 @@ struct SearchSession {
     colors: Vec<Rgb>,
     mode: search::ColorMode,
     keywords: String,
+    tags: Vec<String>,
+    min_score: u8,
     theme_index: usize,
     source: i32,
     token_version: u64,
@@ -970,6 +972,54 @@ fn preferences(ui: &AppWindow) -> search::Preferences {
         accent: Rgb::from_hex(&ui.get_accent_hex()),
         balance: ui.get_balance(),
     }
+}
+
+fn search_threshold(ui: &AppWindow) -> u8 {
+    ui.get_search_threshold().clamp(0, 95) as u8
+}
+
+fn effective_keywords(keywords: &str, tags: &[String]) -> String {
+    let words = search::normalize_keywords(keywords);
+    if tags.is_empty() {
+        words
+    } else if words.is_empty() {
+        tags.join(" ")
+    } else {
+        format!("{words} {}", tags.join(" "))
+    }
+}
+
+fn tags_path() -> PathBuf {
+    palette::data_dir().join("search-tags.txt")
+}
+
+fn load_saved_tags() -> Vec<String> {
+    std::fs::read_to_string(tags_path())
+        .map(|text| {
+            let mut tags = search::parse_tags(&text);
+            tags.truncate(16);
+            tags
+        })
+        .unwrap_or_default()
+}
+
+fn remember_tags(ui: &AppWindow, text: &str) {
+    let mut saved = load_saved_tags();
+    for tag in search::parse_tags(text) {
+        if !saved.contains(&tag) && saved.len() < 16 {
+            saved.push(tag);
+        }
+    }
+    let path = tags_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, saved.join("\n")) {
+        set_status(ui, format!("Не удалось сохранить теги: {e}"));
+        return;
+    }
+    let list = model(saved.into_iter().map(Into::into));
+    ui.set_saved_tags(list);
 }
 
 fn runtime_is_current(runtime: &Arc<Mutex<SearchRuntimeState>>, generation: u64) -> bool {
@@ -989,15 +1039,29 @@ struct ProcessedPage {
     reject_reasons: String,
 }
 
-fn process_search_page(
-    outcome: search::FetchOutcome,
-    colors: &[Rgb],
+struct PageQuery<'a> {
+    colors: &'a [Rgb],
     mode: search::ColorMode,
     theme_index: usize,
     prefs: search::Preferences,
+    tags: &'a [String],
+    min_score: u8,
+}
+
+fn process_search_page(
+    outcome: search::FetchOutcome,
+    query: PageQuery<'_>,
     runtime: &Arc<Mutex<SearchRuntimeState>>,
     generation: u64,
 ) -> ProcessedPage {
+    let PageQuery {
+        colors,
+        mode,
+        theme_index,
+        prefs,
+        tags,
+        min_score,
+    } = query;
     let search::FetchOutcome {
         mut hits,
         total,
@@ -1006,6 +1070,7 @@ fn process_search_page(
         next,
     } = outcome;
     let raw_count = hits.len();
+    hits.retain(|hit| search::hit_matches_tags(hit, tags));
     search::prepare_themed_hits(&mut hits, theme_index);
     search::dedupe_hits(&mut hits);
     let themed_count = hits.len();
@@ -1077,15 +1142,24 @@ fn process_search_page(
                                 return None;
                             }
                         };
-                    if let Some(reason) = search::image_reject_reason(
+                    if let Some(reason) = search::image_reject_reason_with_threshold(
                         &q,
                         colors,
                         gallery_theme && search::is_furry_gallery_hit(&hit),
+                        min_score,
                     ) {
                         *rejected_map.lock().unwrap().entry(reason).or_insert(0) += 1;
                         return None;
                     }
                     hit.score = q.match_score;
+                    if hit.score < min_score {
+                        *rejected_map
+                            .lock()
+                            .unwrap()
+                            .entry("ниже порога схожести палитры")
+                            .or_insert(0) += 1;
+                        return None;
+                    }
                     hit.palette = palette;
                     let thumb = if rgba.width() > 360 || rgba.height() > 240 {
                         image::DynamicImage::ImageRgba8(rgba)
@@ -2216,6 +2290,34 @@ fn main() -> anyhow::Result<()> {
     let pending = Arc::new(Mutex::new(None));
     setup_editor(&ui);
     setup_sphere(&ui);
+    ui.set_saved_tags(model(load_saved_tags().into_iter().map(Into::into)));
+    {
+        let w = ui.as_weak();
+        ui.on_toggle_search_tag(move |tag| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut tags = search::parse_tags(&ui.get_search_tags());
+            let wanted: Vec<String> = search::parse_tags(&tag);
+            if wanted.iter().all(|t| tags.contains(t)) {
+                tags.retain(|t| !wanted.contains(t));
+            } else {
+                for t in wanted {
+                    if !tags.contains(&t) {
+                        tags.push(t);
+                    }
+                }
+            }
+            ui.set_search_tags(tags.join(", ").into());
+            ui.invoke_invalidate_search();
+        });
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_remember_tags(move |text| {
+            let Some(ui) = w.upgrade() else { return };
+            remember_tags(&ui, &text);
+            set_status(&ui, "Теги сохранены для быстрого выбора");
+        });
+    }
     match palette::load_saved(&palette::palettes_path()) {
         Ok(saved) => {
             ui.set_saved(rows(&saved));
@@ -2500,7 +2602,13 @@ fn main() -> anyhow::Result<()> {
                 );
                 return;
             }
-            let keywords = ui.get_search_query().to_string();
+            let raw_keywords = ui.get_search_query().trim().to_string();
+            let tags = search::parse_tags(&ui.get_search_tags());
+            if !tags.is_empty() {
+                remember_tags(&ui, &ui.get_search_tags());
+            }
+            let keywords = effective_keywords(&raw_keywords, &tags);
+            let min_score = search_threshold(&ui);
             let mode = color_mode(&ui);
             let prefs = preferences(&ui);
             let token_for_search = if source == 1 { token } else { None };
@@ -2515,7 +2623,7 @@ fn main() -> anyhow::Result<()> {
             let source_label = if source == 1 {
                 "Pinterest"
             } else if gallery_search {
-                search::FURBOORU_PROVIDER
+                search::GALLERY_PROVIDERS
             } else if wildlife_search {
                 "iNaturalist"
             } else {
@@ -2527,7 +2635,7 @@ fn main() -> anyhow::Result<()> {
                 rt.stage = if source == 1 {
                     "Поиск в Pinterest API…".to_string()
                 } else if gallery_search {
-                    format!("Поиск иллюстраций по теме «{theme_label}» в Furbooru…")
+                    format!("Поиск иллюстраций по теме «{theme_label}» в Furbooru, e621 и Derpibooru…")
                 } else if wildlife_search {
                     format!("Поиск фотографий по теме «{theme_label}» в iNaturalist…")
                 } else {
@@ -2578,10 +2686,14 @@ fn main() -> anyhow::Result<()> {
                     }
                     Ok(process_search_page(
                         outcome,
-                        &colors,
-                        mode,
-                        theme_index,
-                        prefs,
+                        PageQuery {
+                            colors: &colors,
+                            mode,
+                            theme_index,
+                            prefs,
+                            tags: &tags,
+                            min_score,
+                        },
                         &runtime2,
                         gen,
                     ))
@@ -2633,7 +2745,9 @@ fn main() -> anyhow::Result<()> {
                                 prefs,
                                 colors: colors.clone(),
                                 mode,
-                                keywords: keywords.clone(),
+                                keywords: raw_keywords.clone(),
+                                tags: tags.clone(),
+                                min_score,
                                 theme_index,
                                 source,
                                 token_version,
@@ -2740,6 +2854,7 @@ fn main() -> anyhow::Result<()> {
             // не продолжаем старую сессию «молча» — просим повторить поиск.
             let cur_colors: Vec<Rgb> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
             let cur_kw = ui.get_search_query().trim().to_string();
+            let cur_tags = search::parse_tags(&ui.get_search_tags());
             let cur_theme = ui
                 .get_search_theme()
                 .clamp(0, search::theme_count().saturating_sub(1) as i32)
@@ -2747,7 +2862,9 @@ fn main() -> anyhow::Result<()> {
             let cur_source = if ui.get_search_source() == 1 { 1 } else { 0 };
             if cur_colors != sess.colors || preferences(&ui) != sess.prefs
                 || color_mode(&ui) != sess.mode
-                || cur_kw != sess.keywords.trim()
+                || cur_kw != sess.keywords
+                || cur_tags != sess.tags
+                || search_threshold(&ui) != sess.min_score
                 || cur_theme != sess.theme_index
                 || cur_source != sess.source
                 || token_version_state.load(Ordering::SeqCst) != sess.token_version
@@ -2789,13 +2906,14 @@ fn main() -> anyhow::Result<()> {
             let store2 = store.clone();
             let runtime2 = runtime.clone();
             let session2 = session.clone();
+            let sess_keywords = effective_keywords(&sess.keywords, &sess.tags);
             std::thread::spawn(move || {
                 let res: anyhow::Result<ProcessedPage> = (|| {
                     let fetch = |next: &search::SearchCursor| search::fetch_next_page(
                         next,
                         token_now.as_deref(),
                         &sess.colors,
-                        &sess.keywords,
+                        &sess_keywords,
                         sess.theme_index,
                         || runtime_is_current(&runtime2, gen),
                     );
@@ -2822,10 +2940,14 @@ fn main() -> anyhow::Result<()> {
                     }
                     Ok(process_search_page(
                         outcome,
-                        &sess.colors,
-                        sess.mode,
-                        sess.theme_index,
-                        sess.prefs,
+                        PageQuery {
+                            colors: &sess.colors,
+                            mode: sess.mode,
+                            theme_index: sess.theme_index,
+                            prefs: sess.prefs,
+                            tags: &sess.tags,
+                            min_score: sess.min_score,
+                        },
                         &runtime2,
                         gen,
                     ))
