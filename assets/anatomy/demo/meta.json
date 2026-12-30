@@ -1,0 +1,67 @@
+{
+  "id": "demo",
+  "name": "Учебный манекен (заглушка)",
+  "license": "Собственная тестовая схема Arronax Colour",
+  "source": "Создано для проверки 3D-движка; заменить реальными анатомическими моделями",
+  "bones": [
+    {"id": "root", "name": "Корень", "offset": [0, 1.0, 0], "length": 0, "radius": 0.04},
+    {"id": "spine", "name": "Позвоночник", "parent": "root", "offset": [0, 0, 0], "length": 1.0, "radius": 0.06, "rest": [90, 0, 0]},
+    {"id": "neck", "name": "Шея", "parent": "spine", "offset": [0, 0.95, 0], "length": 0.55, "radius": 0.05, "rest": [-30, 0, 0]},
+    {"id": "skull", "name": "Череп", "parent": "neck", "offset": [0, 0.55, 0], "length": 0.32, "radius": 0.10, "rest": [10, 0, 0]},
+    {"id": "tail1", "name": "Хвост 1", "parent": "spine", "offset": [0, 0.02, 0], "length": 0.4, "radius": 0.04, "rest": [180, 0, 0]},
+    {"id": "tail2", "name": "Хвост 2", "parent": "tail1", "offset": [0, 0.4, 0], "length": 0.4, "radius": 0.03, "rest": [10, 0, 0]},
+
+    {"id": "leg_fl_upper", "name": "Передняя левая: плечо", "parent": "spine", "offset": [-0.20, 0.78, 0.05], "length": 0.45, "radius": 0.045, "rest": [90, 0, 0]},
+    {"id": "leg_fl_lower", "name": "Передняя левая: голень", "parent": "leg_fl_upper", "offset": [0, 0.45, 0], "length": 0.42, "radius": 0.032, "rest": [25, 0, 0]},
+    {"id": "leg_fl_hoof", "name": "Передняя левая: копыто", "parent": "leg_fl_lower", "offset": [0, 0.42, 0], "length": 0.08, "radius": 0.045},
+
+    {"id": "leg_fr_upper", "name": "Передняя правая: плечо", "parent": "spine", "offset": [0.20, 0.78, 0.05], "length": 0.45, "radius": 0.045, "rest": [90, 0, 0]},
+    {"id": "leg_fr_lower", "name": "Передняя правая: голень", "parent": "leg_fr_upper", "offset": [0, 0.45, 0], "length": 0.42, "radius": 0.032, "rest": [25, 0, 0]},
+    {"id": "leg_fr_hoof", "name": "Передняя правая: копыто", "parent": "leg_fr_lower", "offset": [0, 0.42, 0], "length": 0.08, "radius": 0.045},
+
+    {"id": "leg_bl_upper", "name": "Задняя левая: бедро", "parent": "spine", "offset": [-0.20, 0.12, 0.05], "length": 0.45, "radius": 0.05, "rest": [90, 0, 0]},
+    {"id": "leg_bl_lower", "name": "Задняя левая: голень", "parent": "leg_bl_upper", "offset": [0, 0.45, 0], "length": 0.42, "radius": 0.034, "rest": [25, 0, 0]},
+    {"id": "leg_bl_hoof", "name": "Задняя левая: копыто", "parent": "leg_bl_lower", "offset": [0, 0.42, 0], "length": 0.08, "radius": 0.045},
+
+    {"id": "leg_br_upper", "name": "Задняя правая: бедро", "parent": "spine", "offset": [0.20, 0.12, 0.05], "length": 0.45, "radius": 0.05, "rest": [90, 0, 0]},
+    {"id": "leg_br_lower", "name": "Задняя правая: голень", "parent": "leg_br_upper", "offset": [0, 0.45, 0], "length": 0.42, "radius": 0.034, "rest": [25, 0, 0]},
+    {"id": "leg_br_hoof", "name": "Задняя правая: копыто", "parent": "leg_br_lower", "offset": [0, 0.42, 0], "length": 0.08, "radius": 0.045}
+  ],
+  "muscles": [
+    {"bone": "spine", "name": "Мышцы спины", "offset": [0, 0.5, 0], "radii": [0.18, 0.46, 0.16]},
+    {"bone": "neck", "name": "Мышцы шеи", "offset": [0, 0.28, 0], "radii": [0.10, 0.28, 0.10]},
+    {"bone": "leg_fl_upper", "name": "Плечевая мышца", "offset": [0, 0.22, 0], "radii": [0.07, 0.23, 0.07]},
+    {"bone": "leg_fr_upper", "name": "Плечевая мышца", "offset": [0, 0.22, 0], "radii": [0.07, 0.23, 0.07]},
+    {"bone": "leg_bl_upper", "name": "Бедренная мышца", "offset": [0, 0.22, 0], "radii": [0.08, 0.24, 0.08]},
+    {"bone": "leg_br_upper", "name": "Бедренная мышца", "offset": [0, 0.22, 0], "radii": [0.08, 0.24, 0.08]},
+    {"bone": "leg_fl_lower", "name": "Мышцы голени", "offset": [0, 0.2, 0], "radii": [0.05, 0.2, 0.05]},
+    {"bone": "leg_fr_lower", "name": "Мышцы голени", "offset": [0, 0.2, 0], "radii": [0.05, 0.2, 0.05]},
+    {"bone": "leg_bl_lower", "name": "Мышцы голени", "offset": [0, 0.2, 0], "radii": [0.05, 0.2, 0.05]},
+    {"bone": "leg_br_lower", "name": "Мышцы голени", "offset": [0, 0.2, 0], "radii": [0.05, 0.2, 0.05]},
+    {"bone": "tail1", "name": "Мышцы хвоста", "offset": [0, 0.2, 0], "radii": [0.06, 0.2, 0.06]}
+  ],
+  "animations": [
+    {
+      "id": "idle",
+      "name": "Покой",
+      "duration": 3.0,
+      "loop": true,
+      "tracks": [
+        {"bone": "neck", "frames": [[0, 0, 0, 0], [1.5, 6, 0, 0], [3, 0, 0, 0]]},
+        {"bone": "tail2", "frames": [[0, 0, -12, 0], [1.5, 0, 12, 0], [3, 0, -12, 0]]},
+        {"bone": "skull", "frames": [[0, 0, 0, 0], [1.5, -4, 0, 0], [3, 0, 0, 0]]}
+      ]
+    },
+    {
+      "id": "nod",
+      "name": "Кивок",
+      "duration": 2.0,
+      "loop": true,
+      "tracks": [
+        {"bone": "neck", "frames": [[0, 0, 0, 0], [0.7, -16, 0, 0], [1.4, 8, 0, 0], [2, 0, 0, 0]]},
+        {"bone": "skull", "frames": [[0, 0, 0, 0], [0.8, 10, 0, 0], [2, 0, 0, 0]]},
+        {"bone": "tail1", "frames": [[0, 0, 0, 0], [1, 0, 8, 0], [2, 0, 0, 0]]}
+      ]
+    }
+  ]
+}

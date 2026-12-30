@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anatomy;
 mod collections;
 mod color;
 mod drop_target;
@@ -27,7 +28,7 @@ use slint::winit_030::{
 use slint::{Image, Model, ModelRc, SharedPixelBuffer, VecModel};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -204,6 +205,435 @@ fn setup_sphere(ui: &AppWindow) {
             Err(e) => set_status(&ui, format!("Копирование сферы: {e:#}")),
         }
     });
+}
+
+#[derive(Clone)]
+struct AnatomyRequest {
+    rig: anatomy::Rig,
+    pose: anatomy::Pose,
+    camera: anatomy::Camera,
+    layer: anatomy::Layer,
+    selected: Option<usize>,
+}
+
+struct AnatomyRuntime {
+    rigs: Arc<Vec<anatomy::Rig>>,
+    model: usize,
+    bone: usize,
+    layer: anatomy::Layer,
+    camera: anatomy::Camera,
+    animation: Option<usize>,
+    manual: anatomy::Pose,
+}
+
+struct AnatomyUiState {
+    model: usize,
+    models: Vec<String>,
+    bones: Vec<String>,
+    bone: usize,
+    rotation: [f32; 3],
+    animations: Vec<String>,
+    animation: i32,
+    layer: i32,
+    info: String,
+}
+
+fn anatomy_effective_pose(rt: &AnatomyRuntime, time: f32) -> anatomy::Pose {
+    let rig = &rt.rigs[rt.model];
+    let mut pose = match rt.animation {
+        Some(index) => rig.sample_animation(index, time),
+        None => anatomy::Pose::for_rig(rig),
+    };
+    for (i, manual) in rt.manual.rotations.iter().enumerate() {
+        if let Some(rot) = pose.rotations.get_mut(i) {
+            for k in 0..3 {
+                rot[k] += manual[k];
+            }
+        }
+    }
+    pose
+}
+
+fn anatomy_request(rt: &AnatomyRuntime, time: f32) -> Option<AnatomyRequest> {
+    let rig = rt.rigs.get(rt.model)?.clone();
+    let selected = (rt.bone < rig.bones.len()).then_some(rt.bone);
+    Some(AnatomyRequest {
+        pose: anatomy_effective_pose(rt, time),
+        rig,
+        camera: rt.camera,
+        layer: rt.layer,
+        selected,
+    })
+}
+
+fn anatomy_ui_state(rt: &AnatomyRuntime) -> AnatomyUiState {
+    let rig = rt.rigs.get(rt.model);
+    let bones: Vec<String> = rig
+        .map(|r| (0..r.bones.len()).map(|i| r.bone_label(i)).collect())
+        .unwrap_or_default();
+    AnatomyUiState {
+        model: rt.model,
+        models: rt.rigs.iter().map(|r| r.name.clone()).collect(),
+        bones,
+        bone: rt.bone,
+        rotation: rt
+            .manual
+            .rotations
+            .get(rt.bone)
+            .copied()
+            .unwrap_or([0.0; 3]),
+        animations: rig
+            .map(|r| {
+                r.animations
+                    .iter()
+                    .map(|a| {
+                        if a.name.is_empty() {
+                            a.id.clone()
+                        } else {
+                            a.name.clone()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        animation: rt.animation.map(|i| i as i32).unwrap_or(-1),
+        layer: match rt.layer {
+            anatomy::Layer::Skeleton => 0,
+            anatomy::Layer::Muscles => 1,
+            anatomy::Layer::Both => 2,
+        },
+        info: rig
+            .map(|r| {
+                format!(
+                    "{} · костей: {}, мышц: {}",
+                    r.name,
+                    r.bones.len(),
+                    r.muscles.len()
+                )
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn anatomy_apply(ui: &AppWindow, state: AnatomyUiState) {
+    ui.set_anatomy_models(model(state.models.into_iter().map(Into::into)));
+    ui.set_anatomy_model(state.model as i32);
+    ui.set_anatomy_bones(model(state.bones.into_iter().map(Into::into)));
+    ui.set_anatomy_bone(state.bone as i32);
+    ui.set_anatomy_rx(state.rotation[0]);
+    ui.set_anatomy_ry(state.rotation[1]);
+    ui.set_anatomy_rz(state.rotation[2]);
+    ui.set_anatomy_animations(model(state.animations.into_iter().map(Into::into)));
+    ui.set_anatomy_animation(state.animation);
+    ui.set_anatomy_layer(state.layer);
+    ui.set_anatomy_info(state.info.into());
+}
+
+fn setup_anatomy(ui: &AppWindow) {
+    let mut rigs = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("assets").join("anatomy")))
+        .map(|dir| anatomy::load_rigs(&dir))
+        .unwrap_or_default();
+    if rigs.is_empty() {
+        if let Ok(rig) =
+            serde_json::from_str::<anatomy::Rig>(include_str!("../assets/anatomy/demo/meta.json"))
+        {
+            rigs.push(rig);
+        }
+    } else {
+        // Во внешней папке реальные риги; учебный манекен добавляем только если его нет.
+        if !rigs.iter().any(|r| r.id == "demo") {
+            if let Ok(rig) = serde_json::from_str::<anatomy::Rig>(include_str!(
+                "../assets/anatomy/demo/meta.json"
+            )) {
+                rigs.push(rig);
+            }
+        }
+    }
+    let rigs = Arc::new(rigs);
+    let first_rig = rigs.first();
+    let manual = first_rig.map(anatomy::Pose::for_rig).unwrap_or_default();
+    let runtime = Arc::new(Mutex::new(AnatomyRuntime {
+        rigs: rigs.clone(),
+        model: 0,
+        bone: 0,
+        layer: anatomy::Layer::Both,
+        camera: anatomy::Camera::default(),
+        animation: first_rig.and_then(|r| (!r.animations.is_empty()).then_some(0)),
+        manual,
+    }));
+
+    let latest: Arc<Mutex<Option<AnatomyRequest>>> = Arc::new(Mutex::new(None));
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let request: Arc<dyn Fn(AnatomyRequest) + Send + Sync> = {
+        let latest = latest.clone();
+        Arc::new(move |req| {
+            *latest.lock().unwrap() = Some(req);
+            let _ = tx.send(());
+        })
+    };
+    {
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            for () in rx {
+                let Some(req) = latest.lock().unwrap().take() else {
+                    continue;
+                };
+                let img = anatomy::render(
+                    &req.rig,
+                    &req.pose,
+                    req.camera,
+                    req.layer,
+                    req.selected,
+                    620,
+                );
+                if weak
+                    .upgrade_in_event_loop(move |ui| ui.set_anatomy_frame(rgba_to_slint(&img)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    let playing = Arc::new(AtomicBool::new(false));
+    let play_gen = Arc::new(AtomicU64::new(0));
+    let stop_playback = {
+        let playing = playing.clone();
+        let play_gen = play_gen.clone();
+        move || {
+            playing.store(false, Ordering::SeqCst);
+            play_gen.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+
+    {
+        let (ui_for_sync, rt, request) = (ui.as_weak(), runtime.clone(), request.clone());
+        let refresh_request = request.clone();
+        let refresh_playing = playing.clone();
+        let refresh = move |time: f32| {
+            let rt = rt.lock().unwrap();
+            let req = anatomy_request(&rt, time);
+            let state = anatomy_ui_state(&rt);
+            let playing_now = refresh_playing.load(Ordering::SeqCst);
+            drop(rt);
+            if let Some(ui) = ui_for_sync.upgrade() {
+                anatomy_apply(&ui, state);
+                ui.set_anatomy_playing(playing_now);
+            }
+            if let Some(req) = req {
+                refresh_request(req);
+            }
+        };
+        let refresh = Arc::new(refresh);
+        {
+            let rt = runtime.lock().unwrap();
+            let state = anatomy_ui_state(&rt);
+            anatomy_apply(ui, state);
+            if let Some(req) = anatomy_request(&rt, 0.0) {
+                request(req);
+            }
+        }
+
+        let w = ui.as_weak();
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            ui.on_anatomy_orbit(move |dx, dy| {
+                {
+                    let mut rt = rt.lock().unwrap();
+                    rt.camera.yaw = (rt.camera.yaw - dx * 0.5).rem_euclid(360.0);
+                    rt.camera.pitch = (rt.camera.pitch + dy * 0.4).clamp(-85.0, 85.0);
+                }
+                refresh(0.0);
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            ui.on_anatomy_zoom(move |delta| {
+                {
+                    let mut rt = rt.lock().unwrap();
+                    rt.camera.zoom = (rt.camera.zoom + delta).clamp(0.4, 3.0);
+                }
+                refresh(0.0);
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            ui.on_anatomy_reset_view(move || {
+                {
+                    let mut rt = rt.lock().unwrap();
+                    rt.camera = anatomy::Camera::default();
+                }
+                refresh(0.0);
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            let stop = stop_playback.clone();
+            let w = w.clone();
+            ui.on_anatomy_select_model(move |index| {
+                stop();
+                {
+                    let mut rt = rt.lock().unwrap();
+                    if index < 0 || index as usize >= rt.rigs.len() {
+                        return;
+                    }
+                    rt.model = index as usize;
+                    rt.bone = 0;
+                    rt.animation = (!rt.rigs[rt.model].animations.is_empty()).then_some(0);
+                    rt.manual = anatomy::Pose::for_rig(&rt.rigs[rt.model]);
+                }
+                refresh(0.0);
+                if let Some(ui) = w.upgrade() {
+                    set_status(&ui, "Модель выбрана. Вращайте её мышью, поза — ползунками.");
+                }
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            ui.on_anatomy_set_layer(move |layer| {
+                {
+                    let mut rt = rt.lock().unwrap();
+                    rt.layer = match layer {
+                        0 => anatomy::Layer::Skeleton,
+                        1 => anatomy::Layer::Muscles,
+                        _ => anatomy::Layer::Both,
+                    };
+                }
+                refresh(0.0);
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            let stop = stop_playback.clone();
+            ui.on_anatomy_select_animation(move |index| {
+                stop();
+                {
+                    let mut rt = rt.lock().unwrap();
+                    let rig = &rt.rigs[rt.model];
+                    if index < 0 || index as usize >= rig.animations.len() {
+                        return;
+                    }
+                    rt.animation = Some(index as usize);
+                }
+                refresh(0.0);
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            let stop = stop_playback.clone();
+            let request = request.clone();
+            let playing = playing.clone();
+            let play_gen = play_gen.clone();
+            let w = w.clone();
+            ui.on_anatomy_toggle_play(move || {
+                if playing.load(Ordering::SeqCst) {
+                    stop();
+                    refresh(0.0);
+                    return;
+                }
+                let (rig, animation, base, camera, layer, selected, model) = {
+                    let mut rt = rt.lock().unwrap();
+                    if rt.animation.is_none() {
+                        let has = !rt.rigs[rt.model].animations.is_empty();
+                        rt.animation = has.then_some(0);
+                    }
+                    let Some(index) = rt.animation else { return };
+                    let rig = rt.rigs[rt.model].clone();
+                    let base = rt.manual.clone();
+                    let selected = (rt.bone < rig.bones.len()).then_some(rt.bone);
+                    (rig, index, base, rt.camera, rt.layer, selected, rt.model)
+                };
+                let _ = (model, refresh.clone());
+                playing.store(true, Ordering::SeqCst);
+                let generation = play_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(ui) = w.upgrade() {
+                    ui.set_anatomy_playing(true);
+                }
+                let request = request.clone();
+                let playing = playing.clone();
+                let play_gen = play_gen.clone();
+                std::thread::spawn(move || {
+                    let start = Instant::now();
+                    while playing.load(Ordering::SeqCst)
+                        && play_gen.load(Ordering::SeqCst) == generation
+                    {
+                        let mut pose =
+                            rig.sample_animation(animation, start.elapsed().as_secs_f32());
+                        for (i, extra) in base.rotations.iter().enumerate() {
+                            if let Some(rot) = pose.rotations.get_mut(i) {
+                                for k in 0..3 {
+                                    rot[k] += extra[k];
+                                }
+                            }
+                        }
+                        request(AnatomyRequest {
+                            rig: rig.clone(),
+                            pose,
+                            camera,
+                            layer,
+                            selected,
+                        });
+                        std::thread::sleep(Duration::from_millis(33));
+                    }
+                });
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            ui.on_anatomy_step_bone(move |delta| {
+                {
+                    let mut rt = rt.lock().unwrap();
+                    let count = rt.rigs[rt.model].bones.len();
+                    if count == 0 {
+                        return;
+                    }
+                    let next = (rt.bone as i32 + delta).rem_euclid(count as i32) as usize;
+                    rt.bone = next;
+                }
+                refresh(0.0);
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            ui.on_anatomy_set_rotation(move |rx, ry, rz| {
+                {
+                    let mut rt = rt.lock().unwrap();
+                    let rotation = [rx.round(), ry.round(), rz.round()];
+                    let bone = rt.bone;
+                    if let Some(slot) = rt.manual.rotations.get_mut(bone) {
+                        *slot = rotation;
+                    }
+                }
+                refresh(0.0);
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            ui.on_anatomy_reset_pose(move || {
+                {
+                    let mut rt = rt.lock().unwrap();
+                    rt.manual = anatomy::Pose::for_rig(&rt.rigs[rt.model]);
+                }
+                refresh(0.0);
+                if let Some(ui) = w.upgrade() {
+                    set_status(&ui, "Поза сброшена");
+                }
+            });
+        }
+    }
 }
 
 impl From<SphereSettings> for sphere::SphereParams {
@@ -2290,6 +2720,7 @@ fn main() -> anyhow::Result<()> {
     let pending = Arc::new(Mutex::new(None));
     setup_editor(&ui);
     setup_sphere(&ui);
+    setup_anatomy(&ui);
     ui.set_saved_tags(model(load_saved_tags().into_iter().map(Into::into)));
     {
         let w = ui.as_weak();

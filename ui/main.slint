@@ -572,6 +572,29 @@ export component AppWindow inherits Window {
 
     in-out property <[RefCard]> search-results;
     in-out property <string> search-query;
+    in property <[string]> anatomy-models;
+    in-out property <int> anatomy-model: 0;
+    in property <image> anatomy-frame;
+    in-out property <int> anatomy-layer: 2;
+    in property <[string]> anatomy-animations;
+    in-out property <int> anatomy-animation: 0;
+    in property <bool> anatomy-playing;
+    in property <[string]> anatomy-bones;
+    in-out property <int> anatomy-bone: 0;
+    in property <float> anatomy-rx;
+    in property <float> anatomy-ry;
+    in property <float> anatomy-rz;
+    in property <string> anatomy-info;
+    callback anatomy-orbit(float, float);
+    callback anatomy-zoom(float);
+    callback anatomy-reset-view();
+    callback anatomy-select-model(int);
+    callback anatomy-set-layer(int);
+    callback anatomy-select-animation(int);
+    callback anatomy-toggle-play();
+    callback anatomy-step-bone(int);
+    callback anatomy-set-rotation(float, float, float);
+    callback anatomy-reset-pose();
     in-out property <string> search-tags;
     in-out property <int> search-threshold: 40;
     in property <[string]> saved-tags;
@@ -684,9 +707,9 @@ export component AppWindow inherits Window {
                 background: Theme.surface;
                 HorizontalLayout {
                     padding: 5px; spacing: 4px;
-                    for title[i] in ["Наборы","Круги","Изображение","Поиск","Сфера","Подборки"] : Action {
+                    for title[i] in ["Наборы","Круги","Изображение","Поиск","Сфера","Подборки","Анатомия"] : Action {
                         size: 38px;
-                        icon: i == 5 ? root.save-icon : i == 0 ? "M3 4 H21 V20 H3 Z M9 4 V20 M15 4 V20" :
+                        icon: i == 5 ? root.save-icon : i == 6 ? "M6 3 H18 V7 H6 Z M6 17 H18 V21 H6 Z M9 7 V17 M15 7 V17" : i == 0 ? "M3 4 H21 V20 H3 Z M9 4 V20 M15 4 V20" :
                               i == 1 ? "M12 2 A10 10 0 1 1 11.99 2 M12 8 A4 4 0 1 1 11.99 8 M12 2 V8 M3.34 17 L8.54 14 M20.66 17 L15.46 14" :
                               i == 2 ? root.image-icon : i == 3 ? "M10.5 4 A6.5 6.5 0 1 1 10.49 4 M15.5 15.5 L21 21" :
                               "M12 2 A10 10 0 1 1 11.99 2 M2.8 12 C6 17 18 17 21.2 12 M12 2 C6 6 6 18 12 22";
@@ -700,7 +723,8 @@ export component AppWindow inherits Window {
                                 i == 1 ? "Перетащите маркер на круге или введите цвет справа." :
                                 i == 2 ? (root.loading ? "Извлекаем цвета…" : root.ready ? "Нажмите на строку цвета, чтобы скопировать HEX" : "Выберите файл или перетащите его в окно") :
                                 i == 3 ? (root.search-selected < 0 ? "Поиск референсов по рабочей палитре" : "Сохраните референс в подборку до смены палитры.") :
-                                i == 5 ? "Подборки хранятся на этом компьютере" : "Перетаскивайте сферу для поворота. Колесо мыши меняет масштаб.";
+                                i == 5 ? "Подборки хранятся на этом компьютере" :
+                                i == 6 ? "Вращайте модель мышью, колесо меняет масштаб" : "Перетаскивайте сферу для поворота. Колесо мыши меняет масштаб.";
                             if i == 5 {root.open-work(root.work-name);}
                         }
                     }
@@ -1639,6 +1663,130 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+            if root.page == 6 : HorizontalLayout {
+                padding: 22px; spacing: 22px;
+                VerticalLayout {
+                    horizontal-stretch: 1; spacing: 10px;
+                    HorizontalLayout {
+                        height: 34px; spacing: 12px;
+                        Heading { text: "Анатомия"; horizontal-stretch: 1; }
+                        Hint { text: root.anatomy-info; vertical-alignment: center; }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1; border-radius: 14px; clip: true;
+                        background: #181a1f;
+                        Image { width: 100%; height: 100%; source: root.anatomy-frame; image-fit: contain; }
+                        if root.anatomy-models.length == 0 : Hint {
+                            horizontal-alignment: center; vertical-alignment: center;
+                            text: "Модели ещё не подготовлены. Добавьте риг в assets/anatomy/<вид>/meta.json.";
+                        }
+                        surface := TouchArea {
+                            mouse-cursor: self.pressed ? grabbing : grab;
+                            moved => {
+                                if self.pressed {
+                                    root.anatomy-orbit((self.mouse-x - self.pressed-x) / 1px, (self.mouse-y - self.pressed-y) / 1px);
+                                }
+                            }
+                            scroll-event(e) => {
+                                if e.delta-y == 0px { return reject; }
+                                root.anatomy-zoom(e.delta-y > 0px ? -0.08 : 0.08);
+                                accept
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 32px; spacing: 6px;
+                        Action { label: "Сбросить вид"; size: 32px; clicked => { root.anatomy-reset-view(); } }
+                        Action { label: "Скелет"; size: 32px; checkable: true; selected: root.anatomy-layer == 0; clicked => { root.anatomy-set-layer(0); } }
+                        Action { label: "Мышцы"; size: 32px; checkable: true; selected: root.anatomy-layer == 1; clicked => { root.anatomy-set-layer(1); } }
+                        Action { label: "Скелет и мышцы"; size: 32px; checkable: true; selected: root.anatomy-layer == 2; clicked => { root.anatomy-set-layer(2); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Action { label: "Сбросить позу"; size: 32px; clicked => { root.anatomy-reset-pose(); } }
+                    }
+                }
+                ScrollView {
+                    width: 330px; content-width: self.visible-width;
+                    VerticalLayout {
+                        alignment: start; spacing: 10px; padding-right: 6px;
+                        Heading { text: "Модели"; }
+                        if root.anatomy-models.length == 0 : Hint { text: "Пока пусто — нужны анатомические риги."; }
+                        for name[i] in root.anatomy-models : Action {
+                            label: name; size: 34px; width: 314px;
+                            checkable: true; selected: root.anatomy-model == i;
+                            clicked => { root.anatomy-select-model(i); }
+                        }
+                        Rule {}
+                        Heading { text: "Поза"; }
+                        HorizontalLayout {
+                            height: 32px; spacing: 6px;
+                            Action { label: "← Кость"; size: 32px; disabled: root.anatomy-bones.length == 0; clicked => { root.anatomy-step-bone(-1); } }
+                            Hint { text: "Кость " + (root.anatomy-bone + 1) + " из " + root.anatomy-bones.length; horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; }
+                            Action { label: "Кость →"; size: 32px; disabled: root.anatomy-bones.length == 0; clicked => { root.anatomy-step-bone(1); } }
+                        }
+                        if root.anatomy-bones.length > 0 : Rectangle {
+                            height: 34px; border-radius: 8px; background: Theme.selected;
+                            Label { text: root.anatomy-bones[root.anatomy-bone]; horizontal-alignment: center; vertical-alignment: center; color: Theme.accent; font-weight: 600; }
+                        }
+                        HorizontalLayout {
+                            height: 28px; spacing: 8px;
+                            Hint { width: 104px; text: "Поворот X"; }
+                            Slider {
+                                accessible-label: "Поворот выбранной кости X";
+                                minimum: -180; maximum: 180; step: 1; value: root.anatomy-rx;
+                                changed(v) => {
+                                    if round(v) != round(root.anatomy-rx) {
+                                        root.anatomy-set-rotation(round(v), root.anatomy-ry, root.anatomy-rz);
+                                    }
+                                }
+                            }
+                            Label { width: 42px; horizontal-alignment: right; text: round(root.anatomy-rx) + "°"; }
+                        }
+                        HorizontalLayout {
+                            height: 28px; spacing: 8px;
+                            Hint { width: 104px; text: "Поворот Y"; }
+                            Slider {
+                                accessible-label: "Поворот выбранной кости Y";
+                                minimum: -180; maximum: 180; step: 1; value: root.anatomy-ry;
+                                changed(v) => {
+                                    if round(v) != round(root.anatomy-ry) {
+                                        root.anatomy-set-rotation(root.anatomy-rx, round(v), root.anatomy-rz);
+                                    }
+                                }
+                            }
+                            Label { width: 42px; horizontal-alignment: right; text: round(root.anatomy-ry) + "°"; }
+                        }
+                        HorizontalLayout {
+                            height: 28px; spacing: 8px;
+                            Hint { width: 104px; text: "Поворот Z"; }
+                            Slider {
+                                accessible-label: "Поворот выбранной кости Z";
+                                minimum: -180; maximum: 180; step: 1; value: root.anatomy-rz;
+                                changed(v) => {
+                                    if round(v) != round(root.anatomy-rz) {
+                                        root.anatomy-set-rotation(root.anatomy-rx, root.anatomy-ry, round(v));
+                                    }
+                                }
+                            }
+                            Label { width: 42px; horizontal-alignment: right; text: round(root.anatomy-rz) + "°"; }
+                        }
+                        Rule {}
+                        Heading { text: "Движение"; }
+                        if root.anatomy-animations.length == 0 : Hint { text: "Клипов пока нет."; }
+                        for anim[i] in root.anatomy-animations : Action {
+                            label: anim; size: 32px; width: 314px;
+                            checkable: true; selected: root.anatomy-animation == i;
+                            clicked => { root.anatomy-select-animation(i); }
+                        }
+                        if root.anatomy-animations.length > 0 : Action {
+                            label: root.anatomy-playing ? "Остановить" : "Воспроизвести";
+                            size: 34px; width: 314px; primary: true;
+                            checkable: true; selected: root.anatomy-playing;
+                            clicked => { root.anatomy-toggle-play(); }
+                        }
+                        Hint { text: "Перетаскивайте модель для поворота, колесо мыши — масштаб."; wrap: word-wrap; }
+                    }
+                }
+            }
             if root.page == 4 : HorizontalLayout {
                 padding: 22px; spacing: 24px;
                 VerticalLayout {
@@ -1953,7 +2101,7 @@ export component AppWindow inherits Window {
             height: 44px; padding-top: 4px; padding-bottom: 4px;
             padding-left: 22px; padding-right: 22px; spacing: 12px;
             Hint { text: InputState.hint != "" ? InputState.hint : root.status; min-width: 0px; horizontal-stretch: 1; wrap: word-wrap; }
-            if root.page != 5 : Action {
+            if root.page != 5 && root.page != 6 : Action {
                 property <int> kind: root.page == 4 ? 2 : root.page == 3 && root.search-selected >= 0 ? 1 : 0;
                 label: root.work-name == "" ? "Создать подборку" : self.kind == 2 ? "Сохранить свет" : self.kind == 1 ? "Сохранить референс" : "Сохранить палитру";
                 hint: root.work-name == "" ? "Открыть «Подборки» и создать первую подборку" : self.label + " в подборку «" + root.work-name + "»";
