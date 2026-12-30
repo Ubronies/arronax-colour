@@ -232,6 +232,18 @@ pub struct SkullMesh {
     cull: bool,
 }
 
+impl SkullMesh {
+    pub(crate) fn into_geometry(self) -> (Vec<[f32; 3]>, Vec<[usize; 3]>) {
+        (
+            self.vertices
+                .into_iter()
+                .map(|V(x, y, z)| [x, y, z])
+                .collect(),
+            self.faces,
+        )
+    }
+}
+
 pub fn parse_obj(text: &str) -> Result<SkullMesh> {
     let mut raw: Vec<V> = Vec::new();
     let mut faces: Vec<[usize; 3]> = Vec::new();

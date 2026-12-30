@@ -210,7 +210,8 @@ fn setup_sphere(ui: &AppWindow) {
 
 #[derive(Clone)]
 struct AnatomyRequest {
-    rig: anatomy::Rig,
+    rig: Arc<anatomy::Rig>,
+    model: usize,
     pose: anatomy::Pose,
     camera: anatomy::Camera,
     layer: anatomy::Layer,
@@ -218,7 +219,7 @@ struct AnatomyRequest {
 }
 
 struct AnatomyRuntime {
-    rigs: Arc<Vec<anatomy::Rig>>,
+    rigs: Vec<Arc<anatomy::Rig>>,
     model: usize,
     bone: usize,
     layer: anatomy::Layer,
@@ -260,6 +261,7 @@ fn anatomy_request(rt: &AnatomyRuntime, time: f32) -> Option<AnatomyRequest> {
     let selected = (rt.bone < rig.bones.len()).then_some(rt.bone);
     Some(AnatomyRequest {
         pose: anatomy_effective_pose(rt, time),
+        model: rt.model,
         rig,
         camera: rt.camera,
         layer: rt.layer,
@@ -358,16 +360,18 @@ fn setup_anatomy(ui: &AppWindow) {
             }
         }
     }
-    let rigs = Arc::new(rigs);
+    let rigs: Vec<_> = rigs.into_iter().map(Arc::new).collect();
     let first_rig = rigs.first();
-    let manual = first_rig.map(anatomy::Pose::for_rig).unwrap_or_default();
+    let manual = first_rig
+        .map(|r| anatomy::Pose::for_rig(r))
+        .unwrap_or_default();
     let runtime = Arc::new(Mutex::new(AnatomyRuntime {
-        rigs: rigs.clone(),
         model: 0,
         bone: 0,
         layer: anatomy::Layer::Both,
-        camera: anatomy::Camera::default(),
+        camera: first_rig.map(|r| r.camera()).unwrap_or_default(),
         animation: first_rig.and_then(|r| (!r.animations.is_empty()).then_some(0)),
+        rigs,
         manual,
     }));
 
@@ -380,7 +384,7 @@ fn setup_anatomy(ui: &AppWindow) {
             let _ = tx.try_send(());
         })
     };
-    let last_frame: Arc<Mutex<Option<image::RgbaImage>>> = Arc::new(Mutex::new(None));
+    let last_frame: Arc<Mutex<Option<(usize, anatomy::Frame)>>> = Arc::new(Mutex::new(None));
     {
         let weak = ui.as_weak();
         let last_frame = last_frame.clone();
@@ -397,9 +401,14 @@ fn setup_anatomy(ui: &AppWindow) {
                     req.selected,
                     620,
                 );
-                *last_frame.lock().unwrap() = Some(img.clone());
+                let last_frame = last_frame.clone();
                 if weak
-                    .upgrade_in_event_loop(move |ui| ui.set_anatomy_frame(rgba_to_slint(&img)))
+                    .upgrade_in_event_loop(move |ui| {
+                        if ui.get_anatomy_model() == req.model as i32 {
+                            ui.set_anatomy_frame(rgba_to_slint(&img.image));
+                            *last_frame.lock().unwrap() = Some((req.model, img));
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -425,9 +434,13 @@ fn setup_anatomy(ui: &AppWindow) {
         let refresh_playing = playing.clone();
         let refresh = move |time: f32| {
             let rt = rt.lock().unwrap();
-            let req = anatomy_request(&rt, time);
-            let state = anatomy_ui_state(&rt);
             let playing_now = refresh_playing.load(Ordering::SeqCst);
+            let req = if playing_now {
+                None
+            } else {
+                anatomy_request(&rt, time)
+            };
+            let state = anatomy_ui_state(&rt);
             drop(rt);
             if let Some(ui) = ui_for_sync.upgrade() {
                 anatomy_apply(&ui, state);
@@ -477,7 +490,7 @@ fn setup_anatomy(ui: &AppWindow) {
             ui.on_anatomy_reset_view(move || {
                 {
                     let mut rt = rt.lock().unwrap();
-                    rt.camera = anatomy::Camera::default();
+                    rt.camera = rt.rigs[rt.model].camera();
                 }
                 refresh(0.0);
             });
@@ -495,6 +508,7 @@ fn setup_anatomy(ui: &AppWindow) {
                         return;
                     }
                     rt.model = index as usize;
+                    rt.camera = rt.rigs[rt.model].camera();
                     rt.bone = 0;
                     rt.animation = (!rt.rigs[rt.model].animations.is_empty()).then_some(0);
                     rt.manual = anatomy::Pose::for_rig(&rt.rigs[rt.model]);
@@ -551,19 +565,16 @@ fn setup_anatomy(ui: &AppWindow) {
                     refresh(0.0);
                     return;
                 }
-                let (rig, animation, base, camera, layer, selected, model) = {
+                {
                     let mut rt = rt.lock().unwrap();
                     if rt.animation.is_none() {
-                        let has = !rt.rigs[rt.model].animations.is_empty();
-                        rt.animation = has.then_some(0);
+                        if rt.rigs[rt.model].animations.is_empty() {
+                            return;
+                        }
+                        rt.animation = Some(0);
                     }
-                    let Some(index) = rt.animation else { return };
-                    let rig = rt.rigs[rt.model].clone();
-                    let base = rt.manual.clone();
-                    let selected = (rt.bone < rig.bones.len()).then_some(rt.bone);
-                    (rig, index, base, rt.camera, rt.layer, selected, rt.model)
-                };
-                let _ = (model, refresh.clone());
+                }
+                let rt = rt.clone();
                 playing.store(true, Ordering::SeqCst);
                 let generation = play_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 if let Some(ui) = w.upgrade() {
@@ -577,22 +588,14 @@ fn setup_anatomy(ui: &AppWindow) {
                     while playing.load(Ordering::SeqCst)
                         && play_gen.load(Ordering::SeqCst) == generation
                     {
-                        let mut pose =
-                            rig.sample_animation(animation, start.elapsed().as_secs_f32());
-                        for (i, extra) in base.rotations.iter().enumerate() {
-                            if let Some(rot) = pose.rotations.get_mut(i) {
-                                for k in 0..3 {
-                                    rot[k] += extra[k];
-                                }
-                            }
+                        let state = rt.lock().unwrap();
+                        if play_gen.load(Ordering::SeqCst) != generation {
+                            break;
                         }
-                        request(AnatomyRequest {
-                            rig: rig.clone(),
-                            pose,
-                            camera,
-                            layer,
-                            selected,
-                        });
+                        if let Some(req) = anatomy_request(&state, start.elapsed().as_secs_f32()) {
+                            request(req);
+                        }
+                        drop(state);
                         std::thread::sleep(Duration::from_millis(33));
                     }
                 });
@@ -648,11 +651,16 @@ fn setup_anatomy(ui: &AppWindow) {
             let rt = runtime.clone();
             let refresh = refresh.clone();
             let w = w.clone();
+            let last_frame = last_frame.clone();
             ui.on_anatomy_pick(move |nx, ny| {
                 let picked = {
                     let mut rt = rt.lock().unwrap();
-                    let pose = anatomy_effective_pose(&rt, 0.0);
-                    let picked = anatomy::pick_bone(&rt.rigs[rt.model], &pose, rt.camera, nx, ny);
+                    let picked = last_frame
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .filter(|(index, _)| *index == rt.model)
+                        .and_then(|(_, f)| f.pick(nx, ny));
                     if let Some(index) = picked {
                         rt.bone = index;
                     }
@@ -675,7 +683,12 @@ fn setup_anatomy(ui: &AppWindow) {
             let last_frame = last_frame.clone();
             ui.on_anatomy_copy_snapshot(move || {
                 let Some(ui) = w.upgrade() else { return };
-                let frame = last_frame.lock().unwrap().clone();
+                let frame = last_frame
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(index, _)| *index as i32 == ui.get_anatomy_model())
+                    .map(|(_, f)| f.image.clone());
                 let Some(img) = frame else {
                     set_status(&ui, "Кадр ещё не готов");
                     return;
@@ -691,7 +704,12 @@ fn setup_anatomy(ui: &AppWindow) {
             let last_frame = last_frame.clone();
             ui.on_anatomy_save_snapshot(move || {
                 let Some(ui) = w.upgrade() else { return };
-                let frame = last_frame.lock().unwrap().clone();
+                let frame = last_frame
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(index, _)| *index as i32 == ui.get_anatomy_model())
+                    .map(|(_, f)| f.image.clone());
                 let Some(img) = frame else {
                     set_status(&ui, "Кадр ещё не готов");
                     return;

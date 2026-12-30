@@ -13,7 +13,7 @@ Arronax Colour 0.20.0 — приложение для Windows на Rust и Slint
 | [src/drop_target.rs](src/drop_target.rs) | OLE `IDropTarget` и чтение буфера (`OleGetClipboard`): CF_HDROP, PNG, CF_DIBV5/CF_DIB, HTML/URL, виртуальные файлы |
 | [src/dropdata.rs](src/dropdata.rs) | Разбор форматов, HTML `<img src>`, URL, data-URI, CF_DIB→BMP, безопасный разбор `file://` |
 | [src/color.rs](src/color.rs) | HEX/RGB/HSV/HSL, OKLab и шесть гармоний |
-| [src/anatomy.rs](src/anatomy.rs), [assets/anatomy](assets/anatomy/) | Загрузка и отрисовка учебных моделей, позы и клипы. При переносе копируйте папку `assets/anatomy` вместе с EXE |
+| [src/anatomy.rs](src/anatomy.rs), [поверхности](src/anatomy/surface.rs), [assets/anatomy](assets/anatomy/) | Загрузка и отрисовка учебных моделей, позы и клипы. При переносе копируйте с EXE обе папки, `assets/anatomy` и `assets/skull-search` |
 | [src/sphere.rs](src/sphere.rs) | Локальный предпросмотр материала, трёх ламп и отражений. Свет складывается в линейном RGB, яркие блики плавно сжимаются перед переводом в sRGB |
 | [src/generator.rs](src/generator.rs) | Пять настроений, закрепление цветов и воспроизводимая генерация |
 | [src/extract.rs](src/extract.rs) | Выборка пикселей (с добором разреженных деталей), до 8 базовых групп, доли и монотонность N |
