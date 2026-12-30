@@ -477,7 +477,11 @@ fn show_extracted(ui: &AppWindow, colors: Vec<extract::Dominant>, requested: usi
     let count = colors.len();
     ui.set_extracted(model(colors.into_iter().map(|c| Swatch {
         fraction: c.share,
-        share: format!("{:.1} %", c.share * 100.).into(),
+        share: if c.share > 0. && c.share < 0.0005 {
+            "< 0,1 %".into()
+        } else {
+            format!("{:.1} %", c.share * 100.).replace('.', ",").into()
+        },
         ..swatch(c.color)
     })));
     if count < requested {
@@ -644,10 +648,12 @@ fn start_image_analysis(
                 }
                 Err(e) => {
                     // Н4: ошибка нового файла не уничтожает предыдущий результат.
-                    set_status(
-                        &ui,
-                        format!("{error_prefix}{e} Предыдущее изображение сохранено."),
-                    );
+                    let suffix = if ui.get_photo_name().is_empty() {
+                        " Выберите другое изображение."
+                    } else {
+                        " Предыдущее изображение сохранено."
+                    };
+                    set_status(&ui, format!("{error_prefix}{e}{suffix}"));
                 }
             }
         });
@@ -1200,6 +1206,7 @@ fn clear_search(
     ui.set_search_loading_more(false);
     ui.set_search_has_more(false);
     ui.set_search_progress("".into());
+    ui.set_search_message("".into());
     ui.set_search_selected(-1);
     ui.set_ref_photo(Image::default());
     ui.set_ref_palette(ModelRc::default());
@@ -1286,7 +1293,6 @@ fn ref_card(idx: usize, r: &RefResult) -> RefCard {
         idx: idx as i32,
         title: r.hit.title.clone().into(),
         author: r.hit.author.clone().into(),
-        license: r.hit.license.clone().into(),
         score: displayed_score(r),
         theme: r.hit.theme.clone().into(),
         theme_score: if search::is_furry_gallery_hit(&r.hit) {
@@ -1296,7 +1302,6 @@ fn ref_card(idx: usize, r: &RefResult) -> RefCard {
         },
         thumb: rgba_to_slint(&r.thumb),
         palette: model(r.hit.palette.iter().map(|&c| swatch(c))),
-        source_link: r.hit.source == search::FURBOORU_PROVIDER,
     }
 }
 
@@ -1568,7 +1573,11 @@ fn start_check(
                     ui.set_update_text(format!("Доступна версия {}", info.version).into());
                     if !quiet {
                         ui.set_status(
-                            format!("Вышла версия {} — нажмите «Установить»", info.version).into(),
+                            format!(
+                                "Вышла версия {}. Скачайте обновление для проверки.",
+                                info.version
+                            )
+                            .into(),
                         );
                     }
                     if let Ok(mut slot) = pending.lock() {
@@ -1578,7 +1587,7 @@ fn start_check(
                 Ok(None) => {
                     if !quiet {
                         ui.set_update_available(false);
-                        ui.set_update_text(format!("У вас последняя версия ({VERSION})").into());
+                        ui.set_update_text("Версия актуальна".into());
                         ui.set_status("Обновлений нет".into());
                     }
                 }
@@ -2420,11 +2429,8 @@ fn main() -> anyhow::Result<()> {
         ui.on_invalidate_search(move || {
             let Some(ui) = w.upgrade() else { return };
             clear_search(&ui, &runtime, &session, &store);
-            ui.set_search_message(
-                "Параметры изменились. Нажмите «Найти», чтобы обновить результаты.".into(),
-            );
             if ui.get_page() == 3 {
-                set_status(&ui, ui.get_search_message());
+                set_status(&ui, "Параметры поиска изменились");
             }
         });
     }
@@ -3126,7 +3132,6 @@ fn main() -> anyhow::Result<()> {
             }
             clear_search(&ui, &runtime, &session, &store);
             ui.set_object_colors(enabled);
-            ui.set_search_message("Режим изменён. Нажмите «Найти» для нового поиска.".into());
             set_status(
                 &ui,
                 if enabled {
@@ -3145,18 +3150,12 @@ fn main() -> anyhow::Result<()> {
         ui.on_set_search_theme(move |idx| {
             let Some(ui) = w.upgrade() else { return };
             let idx = idx.clamp(0, search::theme_count().saturating_sub(1) as i32);
-            if idx == ui.get_search_theme() { return; }
+            if idx == ui.get_search_theme() {
+                return;
+            }
             let label = search::theme_by_index(idx as usize).label;
             clear_search(&ui, &runtime, &session, &store);
             ui.set_search_theme(idx);
-            ui.set_search_message(
-                if idx == 0 {
-                    "Тема «Все»: подбор по палитре без тематического фильтра; можно добавить ключевые слова."
-                } else {
-                    "Тема выбрана. Нажмите «Найти», чтобы получить референсы окраса по цветам палитры и теме."
-                }
-                .into(),
-            );
             set_status(&ui, format!("Тема поиска: {}", label));
         });
     }
@@ -3168,21 +3167,19 @@ fn main() -> anyhow::Result<()> {
         ui.on_set_search_source(move |src| {
             let Some(ui) = w.upgrade() else { return };
             let src = if src == 1 { 1 } else { 0 };
-            if src == ui.get_search_source() {return;}
+            if src == ui.get_search_source() {
+                return;
+            }
             clear_search(&ui, &runtime, &session, &store);
             ui.set_search_source(src);
-            if src == 1 {
-                let msg = if ui.get_pinterest_has_token() {
-                    "Pinterest API: токен сохранён. Нажмите «Найти в Pinterest» или вставьте картинку из буфера."
+            set_status(
+                &ui,
+                if src == 1 {
+                    "Источник: Pinterest"
                 } else {
-                    "Pinterest: нужен OAuth-токен (pins:read) для API. Без токена откройте Pinterest в браузере, скопируйте картинку и нажмите «Вставить картинку из буфера»."
-                };
-                ui.set_search_message(msg.into());
-                set_status(&ui, "Источник: Pinterest");
-            } else {
-                ui.set_search_message("".into());
-                set_status(&ui, "Открытый поиск: Openverse и Wikimedia Commons");
-            }
+                    "Открытый поиск"
+                },
+            );
         });
     }
     {
@@ -3487,6 +3484,25 @@ mod tests {
         slint::platform::set_platform(Box::new(Memory)).unwrap();
         let ui = AppWindow::new().unwrap();
         setup_editor(&ui);
+        assert!(ui.get_can_search());
+        ui.set_search_source(1);
+        assert!(!ui.get_can_search());
+        ui.set_pinterest_has_token(true);
+        assert!(ui.get_can_search());
+        ui.set_search_loading_more(true);
+        assert!(!ui.get_can_search());
+        ui.set_search_loading_more(false);
+        ui.set_search_source(0);
+        ui.set_pinterest_has_token(false);
+        show_extracted(
+            &ui,
+            vec![extract::Dominant {
+                color: Rgb::new(1, 2, 3),
+                share: 0.0002,
+            }],
+            1,
+        );
+        assert_eq!(ui.get_extracted().row_data(0).unwrap().share, "< 0,1 %");
         let preset = ui.get_preview();
         for i in 0..3 {
             ui.invoke_toggle_lock(i);
@@ -3528,6 +3544,7 @@ mod tests {
         );
         ui.invoke_apply_list(ModelRc::default());
         assert_eq!(ui.get_palette().row_count(), 0);
+        assert!(!ui.get_can_search());
         ui.invoke_undo_palette();
         assert_eq!(
             ui.get_palette().iter().map(|s| s.hex).collect::<Vec<_>>(),

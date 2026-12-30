@@ -12,6 +12,25 @@ pub struct Dominant {
     pub share: f32,
 }
 
+/// Сглаженный край (антиалиасинг) даёт промежуточные цвета, которых нет в рисунке.
+/// Берём только пиксели внутри однотонных областей: сам пиксель и его соседи непрозрачны
+/// и близки по цвету. У границ кадра соседей нет — их не учитываем.
+fn is_flat(img: &impl GenericImageView<Pixel = Rgba<u8>>, x: u32, y: u32, rgba: [u8; 4]) -> bool {
+    let (w, h) = img.dimensions();
+    let near = |nx: u32, ny: u32| {
+        let p = img.get_pixel(nx, ny).0;
+        p[3] >= 128
+            && p[..3]
+                .iter()
+                .zip(&rgba[..3])
+                .all(|(a, b)| a.abs_diff(*b) <= 24)
+    };
+    (x == 0 || near(x - 1, y))
+        && (x + 1 >= w || near(x + 1, y))
+        && (y == 0 || near(x, y - 1))
+        && (y + 1 >= h || near(x, y + 1))
+}
+
 pub fn sample(img: &impl GenericImageView<Pixel = Rgba<u8>>) -> Vec<Lab> {
     let (w, h) = img.dimensions();
     let total = u64::from(w) * u64::from(h);
@@ -21,16 +40,15 @@ pub fn sample(img: &impl GenericImageView<Pixel = Rgba<u8>>) -> Vec<Lab> {
     // По одному исходному пикселю на интервал: не усредняем прозрачный фон с краем объекта.
     for i in 0..count {
         let j = ((i as f64 + rng.unit()) * total as f64 / count as f64) as u64;
-        let [r, g, b, a] = img
-            .get_pixel((j % w as u64) as u32, (j / w as u64) as u32)
-            .0;
-        if a >= 128 {
-            out.push(Rgb::new(r, g, b).oklab());
+        let (x, y) = ((j % w as u64) as u32, (j / w as u64) as u32);
+        let rgba = img.get_pixel(x, y).0;
+        if rgba[3] >= 128 && is_flat(img, x, y, rgba) {
+            out.push(Rgb::new(rgba[0], rgba[1], rgba[2]).oklab());
         }
     }
     // С19: у разреженного рисунка/маленькой детали на прозрачном холсте выборка
     // может дать слишком мало видимых пикселей — тогда честно собираем видимые пиксели полным проходом.
-    if out.len() < 512 && total > count {
+    if out.len() < 512 && total > out.len() as u64 {
         out.clear();
         out.extend(
             img.pixels()
@@ -224,7 +242,8 @@ mod tests {
     fn deterministic_on_large_gradient() {
         let img = RgbaImage::from_fn(2500, 1400, |x, y| Rgba([x as u8, y as u8, 54, 255]));
         let pixels = sample(&img);
-        assert_eq!(pixels.len(), MAX_SAMPLES as usize);
+        // Сглаженные края отсекаются, на градиенте с разрывами каналов это доли процента выборки.
+        assert!(pixels.len() > 16_000, "выборка {}", pixels.len());
         let colors = extract_colors(&pixels, 8);
         assert_eq!(colors, extract_colors(&sample(&img), 8));
         assert!(colors.windows(2).all(|pair| pair[0].share >= pair[1].share));
@@ -377,6 +396,34 @@ mod tests {
         }
         assert_eq!(extract_colors(&samples, 7).len(), 6);
         assert_eq!(extract_colors(&samples, 8).len(), 6);
+    }
+
+    #[test]
+    fn icon_extraction_keeps_accent_colors_and_skips_antialiasing() {
+        let img = image::load_from_memory(include_bytes!("../assets/app-icon.png"))
+            .unwrap()
+            .to_rgba8();
+        let samples = sample(&img);
+        for k in [5usize, 6, 8] {
+            let got = extract_colors(&samples, k);
+            let near = |hex: &str, tolerance: i32| {
+                let want = Rgb::from_hex(hex).unwrap();
+                got.iter().any(|c| {
+                    (c.color.r as i32 - want.r as i32).abs() <= tolerance
+                        && (c.color.g as i32 - want.g as i32).abs() <= tolerance
+                        && (c.color.b as i32 - want.b as i32).abs() <= tolerance
+                })
+            };
+            assert!(near("#ABECD3", 24), "k={k}: пропал голубой: {got:?}");
+            assert!(near("#FDE1A3", 24), "k={k}: пропал жёлтый: {got:?}");
+            assert!(near("#FC937C", 24), "k={k}: пропал коралловый: {got:?}");
+        }
+        // Промежуточные цвета сглаженных краёв не должны попадать в палитру.
+        let got = extract_colors(&samples, 8);
+        assert!(
+            !got.iter().any(|c| c.color.to_hex() == "#8A7A6D"),
+            "в палитре цвет сглаженного края: {got:?}"
+        );
     }
 }
 
