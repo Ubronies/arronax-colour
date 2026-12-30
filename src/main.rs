@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod collections;
 mod color;
 mod drop_target;
 mod dropdata;
@@ -7,12 +8,14 @@ mod extract;
 mod generator;
 mod palette;
 mod search;
+mod sphere;
 mod update;
 
 slint::include_modules!();
 
 use anyhow::Context;
 use color::Rgb;
+use image::GenericImageView;
 use palette::{Palette as PaletteData, MAX_COLORS};
 use slint::winit_030::{
     winit::{
@@ -68,6 +71,100 @@ fn rgba_to_slint(img: &image::RgbaImage) -> Image {
     let mut buf = SharedPixelBuffer::<slint::Rgba8Pixel>::new(img.width(), img.height());
     buf.make_mut_bytes().copy_from_slice(img.as_raw());
     Image::from_rgba8(buf)
+}
+
+fn setup_sphere(ui: &AppWindow) {
+    #[cfg(windows)]
+    {
+        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::cell::RefCell;
+        use windows::Win32::Foundation::{COLORREF, HWND};
+        use windows::Win32::UI::Controls::Dialogs::{
+            ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
+        };
+
+        let weak = ui.as_weak();
+        let custom = RefCell::new([COLORREF(0xFFFFFF); 16]);
+        ui.set_sphere_has_picker(true);
+        ui.on_pick_sphere_color(move |hex| {
+            let Some(ui) = weak.upgrade() else {
+                return hex;
+            };
+            let Some(Rgb { r, g, b }) = Rgb::from_hex(&hex) else {
+                return hex;
+            };
+            ui.window()
+                .with_winit_window(|window| {
+                    let Ok(handle) = window.window_handle() else {
+                        return hex.clone();
+                    };
+                    let RawWindowHandle::Win32(owner) = handle.as_raw() else {
+                        return hex.clone();
+                    };
+                    let Ok(mut colors) = custom.try_borrow_mut() else {
+                        return hex.clone();
+                    };
+                    let mut dialog = CHOOSECOLORW {
+                        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+                        hwndOwner: HWND(owner.hwnd.get() as _),
+                        rgbResult: COLORREF(u32::from_le_bytes([r, g, b, 0])),
+                        lpCustColors: colors.as_mut_ptr(),
+                        Flags: CC_FULLOPEN | CC_RGBINIT,
+                        ..Default::default()
+                    };
+                    // Windows uses the caller-owned color buffer while this modal dialog is open.
+                    if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
+                        let [r, g, b, _] = dialog.rgbResult.0.to_le_bytes();
+                        Rgb::new(r, g, b).to_hex().into()
+                    } else {
+                        hex.clone()
+                    }
+                })
+                .unwrap_or(hex)
+        });
+    }
+    ui.on_sphere_hex(|text| {
+        Rgb::from_hex(&text)
+            .map(|color| color.to_hex().into())
+            .unwrap_or_default()
+    });
+    ui.on_sphere_color(|text| {
+        let Rgb { r, g, b } = Rgb::from_hex(&text).unwrap_or(Rgb::new(0, 0, 0));
+        slint::Color::from_rgb_u8(r, g, b)
+    });
+    ui.on_sphere_rgb(|c| Rgb::new(c.red(), c.green(), c.blue()).to_hex().into());
+    ui.on_render_sphere(|settings| rgba_to_slint(&sphere::render(settings.into())));
+    let weak = ui.as_weak();
+    ui.on_copy_sphere(move |mut settings| {
+        let Some(ui) = weak.upgrade() else { return };
+        next_copy_generation();
+        settings.size = 560;
+        match copy_rgba_to_clipboard(&ui, &sphere::render(settings.into())) {
+            Ok(()) => set_status(&ui, "Сфера скопирована · 560 × 560"),
+            Err(e) => set_status(&ui, format!("Копирование сферы: {e:#}")),
+        }
+    });
+}
+
+impl From<SphereSettings> for sphere::SphereParams {
+    fn from(settings: SphereSettings) -> Self {
+        let studio_color = |hex: &str| Rgb::from_hex(hex).unwrap_or(Rgb::new(255, 255, 255));
+        Self {
+            size: settings.size,
+            neutral: settings.neutral,
+            material: settings.material,
+            base: Rgb::from_hex(&settings.base).unwrap_or(Rgb::new(217, 142, 113)),
+            lights: [settings.key, settings.fill, settings.rim].map(|light| sphere::Light {
+                color: studio_color(&light.hex),
+                enabled: light.enabled,
+                intensity: light.intensity / 100.0,
+                azimuth: light.azimuth,
+                elevation: light.elevation,
+            }),
+            reflection: studio_color(&settings.reflection),
+            roughness: settings.roughness,
+        }
+    }
 }
 
 fn model<T: Clone + 'static>(rows: impl Iterator<Item = T>) -> ModelRc<T> {
@@ -297,10 +394,28 @@ fn append_colors(current: &mut Vec<Rgb>, additions: &[Rgb]) -> Result<(), &'stat
         return Err("Эти цвета уже есть в палитре");
     }
     if current.len() + new.len() > MAX_COLORS {
-        return Err("В палитре помещается 8 цветов. Уберите лишние цвета.");
+        return Err("Лимит 8 цветов. Ничего не добавлено. Освободите место в «Кругах».");
     }
     current.extend(new);
     Ok(())
+}
+
+fn set_working(ui: &AppWindow, colors: Vec<Rgb>, undo: bool) {
+    let old = ui.get_palette();
+    if old.iter().map(|s| rgb(&s)).eq(colors.iter().copied()) {
+        return;
+    }
+    ui.set_previous_palette(if undo { ModelRc::default() } else { old });
+    ui.set_can_undo(!undo);
+    let prefs = preferences(ui);
+    if !prefs.required.is_some_and(|c| colors.contains(&c)) {
+        ui.set_required_hex("".into());
+    }
+    if !prefs.accent.is_some_and(|c| colors.contains(&c)) || colors.len() < 2 {
+        ui.set_accent_hex("".into());
+    }
+    ui.set_palette(model(colors.into_iter().map(swatch)));
+    ui.invoke_invalidate_search();
 }
 
 fn show_extracted(ui: &AppWindow, colors: Vec<extract::Dominant>, requested: usize) {
@@ -366,6 +481,80 @@ fn clipboard_image() -> anyhow::Result<image::RgbaImage> {
     image_from_rgba(data.width, data.height, data.bytes.into_owned())
 }
 
+fn install_samples(ui: &AppWindow, samples: Vec<[f32; 3]>) {
+    let weak = ui.as_weak();
+    ui.on_recalculate(move |count| {
+        if let Some(ui) = weak.upgrade() {
+            show_extracted(
+                &ui,
+                extract::extract_colors(&samples, count as usize),
+                count as usize,
+            );
+        }
+    });
+}
+
+// Slint передаёт доли видимого изображения без полей. Конец прямоугольника не входит в область.
+fn pixel_bounds(area: &Region, (w, h): (u32, u32)) -> (u32, u32, u32, u32) {
+    let axis = |a: f32, b: f32, n: u32| {
+        let start = ((a.min(b) * n as f32).floor() as u32).min(n - 1);
+        let end = ((a.max(b) * n as f32).ceil() as u32).clamp(start + 1, n);
+        (start, end - start)
+    };
+    let (x, width) = axis(area.x1, area.x2, w);
+    let (y, height) = axis(area.y1, area.y2, h);
+    (x, y, width, height)
+}
+
+fn setup_photo_tools(ui: &AppWindow, img: image::DynamicImage) {
+    let weak = ui.as_weak();
+    let img = Arc::new(img);
+    ui.on_inspect_photo(move |area, pick| {
+        let Some(ui) = weak.upgrade() else { return };
+        if ui.get_loading() {
+            return;
+        }
+        let (x, y, w, h) = pixel_bounds(&area, img.dimensions());
+        if pick {
+            let [r, g, b, a] = img.get_pixel(x, y).0;
+            if a < 128 {
+                ui.set_sample_hex("".into());
+                set_status(&ui, "Прозрачный пиксель. Выберите другой.");
+            } else {
+                let hex = Rgb::new(r, g, b).to_hex();
+                set_status(&ui, format!("Пипетка · {hex}"));
+                ui.set_sample_hex(hex.into());
+            }
+            return;
+        }
+        let img = img.clone();
+        let weak = ui.as_weak();
+        let k = ui.get_count() as usize;
+        ui.set_loading(true);
+        std::thread::spawn(move || {
+            let samples = extract::sample(&*img.view(x, y, w, h));
+            let colors = extract::extract_colors(&samples, k);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_loading(false);
+                if samples.is_empty() {
+                    set_status(
+                        &ui,
+                        "В выделении нет видимых пикселей. Область не изменена.",
+                    );
+                    return;
+                }
+                ui.set_region(if (x, y, w, h) == (0, 0, img.width(), img.height()) {
+                    Region::default()
+                } else {
+                    area
+                });
+                show_extracted(&ui, colors, k);
+                install_samples(&ui, samples);
+            });
+        });
+    });
+}
+
 fn start_image_analysis(
     ui: &AppWindow,
     name: String,
@@ -385,25 +574,18 @@ fn start_image_analysis(
     let k = ui.get_count() as usize;
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let decoded = work().and_then(|img| analyze_image(&img, k));
+        let decoded = work().and_then(|img| analyze_image(&img, k).map(|result| (img, result)));
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_loading(false);
             match decoded {
-                Ok((preview, samples, colors)) => {
+                Ok((img, (preview, samples, colors))) => {
                     ui.set_photo_name(name.into());
                     ui.set_photo(rgba_to_slint(&preview));
+                    ui.set_region(Region::default());
+                    ui.set_sample_hex("".into());
                     show_extracted(&ui, colors, k);
-                    let weak = ui.as_weak();
-                    ui.on_recalculate(move |count| {
-                        if let Some(ui) = weak.upgrade() {
-                            let requested = count as usize;
-                            show_extracted(
-                                &ui,
-                                extract::extract_colors(&samples, requested),
-                                requested,
-                            );
-                        }
-                    });
+                    install_samples(&ui, samples);
+                    setup_photo_tools(&ui, img);
                 }
                 Err(e) => {
                     // Н4: ошибка нового файла не уничтожает предыдущий результат.
@@ -703,6 +885,7 @@ struct SearchRuntimeState {
 
 #[derive(Clone)]
 struct SearchSession {
+    prefs: search::Preferences,
     colors: Vec<Rgb>,
     mode: search::ColorMode,
     keywords: String,
@@ -713,6 +896,14 @@ struct SearchSession {
     provider: String,
     note: Option<String>,
     cursor: Option<search::SearchCursor>,
+}
+
+fn preferences(ui: &AppWindow) -> search::Preferences {
+    search::Preferences {
+        required: Rgb::from_hex(&ui.get_required_hex()),
+        accent: Rgb::from_hex(&ui.get_accent_hex()),
+        balance: ui.get_balance(),
+    }
 }
 
 fn runtime_is_current(runtime: &Arc<Mutex<SearchRuntimeState>>, generation: u64) -> bool {
@@ -737,6 +928,7 @@ fn process_search_page(
     colors: &[Rgb],
     mode: search::ColorMode,
     theme_index: usize,
+    prefs: search::Preferences,
     runtime: &Arc<Mutex<SearchRuntimeState>>,
     generation: u64,
 ) -> ProcessedPage {
@@ -811,13 +1003,14 @@ fn process_search_page(
                         }
                     };
                     let rgba = img.into_rgba8();
-                    let (q, palette) = match search::analyze_reference(&rgba, colors, mode) {
-                        Ok(result) => result,
-                        Err(reason) => {
-                            *rejected_map.lock().unwrap().entry(reason).or_insert(0) += 1;
-                            return None;
-                        }
-                    };
+                    let (q, palette) =
+                        match search::analyze_with_preferences(&rgba, colors, mode, prefs) {
+                            Ok(result) => result,
+                            Err(reason) => {
+                                *rejected_map.lock().unwrap().entry(reason).or_insert(0) += 1;
+                                return None;
+                            }
+                        };
                     if let Some(reason) = search::image_reject_reason(
                         &q,
                         colors,
@@ -879,7 +1072,7 @@ fn process_search_page(
         r.hit.rank_score = if gallery_theme && search::is_furry_gallery_hit(&r.hit) {
             r.hit.score
         } else {
-            search::combined_rank(r.hit.score, r.hit.theme_score, theme_index)
+            prefs.rank(r.hit.score, r.hit.theme_score, theme_index)
         };
     }
     out.sort_by_key(|r| std::cmp::Reverse(r.hit.rank_score));
@@ -953,6 +1146,9 @@ fn clear_search(
     ui.set_search_has_more(false);
     ui.set_search_progress("".into());
     ui.set_search_selected(-1);
+    ui.set_ref_photo(Image::default());
+    ui.set_ref_palette(ModelRc::default());
+    ui.set_ref_link("".into());
     ui.set_search_results(model(std::iter::empty::<RefCard>()));
     ui.set_search_row_count(0);
     if let Ok(mut g) = store.lock() {
@@ -966,16 +1162,19 @@ fn manual_ref_result(
     link: Option<String>,
     target: &[Rgb],
     mode: search::ColorMode,
+    prefs: search::Preferences,
 ) -> anyhow::Result<RefResult> {
-    let (score, palette, object_unknown) = match search::analyze_reference(img, target, mode) {
-        Ok((quality, palette)) => (quality.match_score, palette, false),
-        Err(search::NO_OBJECT) => {
-            let (_, palette) = search::analyze_reference(img, target, search::ColorMode::Scene)
-                .map_err(anyhow::Error::msg)?;
-            (0, palette, true)
-        }
-        Err(reason) => anyhow::bail!(reason),
-    };
+    let (score, palette, object_unknown) =
+        match search::analyze_with_preferences(img, target, mode, prefs) {
+            Ok((quality, palette)) => (quality.match_score, palette, false),
+            Err(search::NO_OBJECT) => {
+                let (_, palette) =
+                    search::analyze_with_preferences(img, target, search::ColorMode::Scene, prefs)
+                        .map_err(anyhow::Error::msg)?;
+                (0, palette, true)
+            }
+            Err(reason) => anyhow::bail!(reason),
+        };
     let link = link
         .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
         .unwrap_or_default();
@@ -1106,7 +1305,39 @@ fn set_ref_selected(ui: &AppWindow, r: &RefResult, idx: usize) {
     ui.set_ref_palette(model(r.hit.palette.iter().map(|&c| swatch(c))));
 }
 
-fn copy_rgba_to_clipboard(img: &image::RgbaImage) -> anyhow::Result<()> {
+#[cfg(windows)]
+fn copy_rgba_to_clipboard(ui: &AppWindow, img: &image::RgbaImage) -> anyhow::Result<()> {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    // Готовим оба формата до открытия буфера. Windows нужен HWND владельца после EmptyClipboard.
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png)?;
+    let mut bmp = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut bmp, image::ImageFormat::Bmp)?;
+    let dib = bmp
+        .get_ref()
+        .get(14..)
+        .context("Не удалось подготовить DIB")?;
+    let format = clipboard_win::register_format("PNG").context("Недоступен формат PNG")?;
+    ui.window()
+        .with_winit_window(|window| -> anyhow::Result<()> {
+            let RawWindowHandle::Win32(owner) = window.window_handle()?.as_raw() else {
+                anyhow::bail!("Нет окна Windows")
+            };
+            let _board = clipboard_win::Clipboard::new_attempts_for(owner.hwnd.get() as _, 10)
+                .map_err(|e| anyhow::anyhow!("Буфер обмена занят ({e})"))?;
+            clipboard_win::empty()
+                .map_err(|e| anyhow::anyhow!("Не удалось очистить буфер ({e})"))?;
+            clipboard_win::raw::set_without_clear(format.get(), png.get_ref())
+                .map_err(|e| anyhow::anyhow!("Ошибка записи PNG ({e})"))?;
+            clipboard_win::raw::set_without_clear(clipboard_win::formats::CF_DIB, dib)
+                .map_err(|e| anyhow::anyhow!("Записан только PNG, ошибка DIB ({e})"))?;
+            Ok(())
+        })
+        .context("Нет окна для копирования")?
+}
+
+#[cfg(not(windows))]
+fn copy_rgba_to_clipboard(_ui: &AppWindow, img: &image::RgbaImage) -> anyhow::Result<()> {
     let mut board = arboard::Clipboard::new().context("буфер обмена недоступен")?;
     let (w, h) = img.dimensions();
     board
@@ -1211,30 +1442,33 @@ fn write_export_titled(
         "Выберите файл с расширением .json"
     );
     anyhow::ensure!(colors.row_count() > 0, "Нет цветов для экспорта");
-    let library = palette::palettes_path();
-    anyhow::ensure!(
-        path.to_string_lossy().to_lowercase() != library.to_string_lossy().to_lowercase(),
-        "Нельзя перезаписать библиотеку избранного. Выберите другое имя файла."
-    );
+    for library in [palette::palettes_path(), collections::path()] {
+        anyhow::ensure!(
+            path.to_string_lossy().to_lowercase() != library.to_string_lossy().to_lowercase(),
+            "Нельзя перезаписать файл избранного или подборок. Выберите другое имя файла."
+        );
+        // С21: сравниваем канонические пути (защита от ссылок/альтернативных написаний)
+        // и пишем атомарно, не обрезая существующий файл до завершения записи.
+        let canonical_or_parent = |p: &std::path::Path| -> Option<PathBuf> {
+            if p.exists() {
+                std::fs::canonicalize(p).ok()
+            } else {
+                let parent = p.parent()?.canonicalize().ok()?;
+                let name = p.file_name()?;
+                Some(parent.join(name))
+            }
+        };
+        if let (Some(target), Some(lib)) =
+            (canonical_or_parent(path), canonical_or_parent(&library))
+        {
+            anyhow::ensure!(
+                target != lib,
+                "Нельзя перезаписать файл избранного или подборок. Выберите другое имя файла."
+            );
+        }
+    }
     let palette = PaletteData::from_rgb(title, &colors.iter().map(|s| rgb(&s)).collect::<Vec<_>>());
     let json = serde_json::to_vec_pretty(&palette)?;
-    // С21: сравниваем канонические пути (защита от ссылок/альтернативных написаний)
-    // и пишем атомарно, не обрезая существующий файл до завершения записи.
-    let canonical_or_parent = |p: &std::path::Path| -> Option<PathBuf> {
-        if p.exists() {
-            std::fs::canonicalize(p).ok()
-        } else {
-            let parent = p.parent()?.canonicalize().ok()?;
-            let name = p.file_name()?;
-            Some(parent.join(name))
-        }
-    };
-    if let (Some(target), Some(lib)) = (canonical_or_parent(path), canonical_or_parent(&library)) {
-        anyhow::ensure!(
-            target != lib,
-            "Нельзя перезаписать библиотеку избранного. Выберите другое имя файла."
-        );
-    }
     palette::atomic_write(path, &json)?;
     Ok(())
 }
@@ -1396,7 +1630,7 @@ fn setup_editor(ui: &AppWindow) {
         set_status(
             &ui,
             format!(
-                "{}: {} цветов. «Заменить палитру комплектом» или «Дополнить палитру».",
+                "{}: {} цветов. «Заменить палитру» или «Добавить цвета».",
                 HARMONIES[index as usize].0, count
             ),
         );
@@ -1515,63 +1749,74 @@ fn setup_editor(ui: &AppWindow) {
     let w = ui.as_weak();
     ui.on_apply_list(move |colors| {
         let Some(ui) = w.upgrade() else { return };
-        // Н2: ахроматические гармонии могут содержать одинаковые цвета — не дублируем их в палитре.
-        let mut unique: Vec<Rgb> = Vec::new();
+        let mut unique = Vec::new();
         for c in colors.iter().map(|s| rgb(&s)) {
             if !unique.contains(&c) {
                 unique.push(c);
             }
-            if unique.len() >= MAX_COLORS {
-                break;
-            }
+        }
+        if unique.len() > MAX_COLORS {
+            set_status(&ui, "Больше 8 цветов. Палитра не изменилась.");
+            return;
         }
         if let Some(&first) = unique.first() {
-            ui.set_palette(model(unique.into_iter().map(swatch)));
             select(&ui, first);
-            ui.set_page(1);
-            set_status(
-                &ui,
-                "Палитра заменена. Нажмите на образец, чтобы выбрать цвет.",
-            );
         }
+        if ui.get_page() == 0 && !unique.is_empty() {
+            ui.set_page(1);
+        }
+        set_working(&ui, unique, false);
+        set_status(
+            &ui,
+            if ui.get_palette().row_count() == 0 {
+                "Палитра очищена"
+            } else {
+                "Рабочая палитра заменена"
+            },
+        );
     });
     let w = ui.as_weak();
-    ui.on_add_colors(move |harmony| {
+    ui.on_undo_palette(move || {
+        let Some(ui) = w.upgrade() else { return };
+        if !ui.get_can_undo() {
+            return;
+        }
+        let colors: Vec<_> = ui.get_previous_palette().iter().map(|s| rgb(&s)).collect();
+        if let Some(&first) = colors.first() {
+            select(&ui, first);
+        }
+        set_working(&ui, colors, true);
+        set_status(&ui, "Палитра восстановлена");
+    });
+    let w = ui.as_weak();
+    ui.on_add_list(move |colors| {
         let Some(ui) = w.upgrade() else { return };
         let mut current: Vec<_> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
-        let single = (!harmony).then(|| Rgb::from_hsv(ui.get_hue(), ui.get_sat(), ui.get_val()));
-        let additions: Vec<Rgb> = if harmony {
-            ui.get_harmonies()
-                .row_data(ui.get_scheme() as usize)
-                .map(|p| p.colors.iter().map(|s| rgb(&s)).collect())
-                .unwrap_or_default()
-        } else {
-            single.into_iter().collect()
-        };
+        let additions: Vec<_> = colors.iter().map(|s| rgb(&s)).collect();
         match append_colors(&mut current, &additions) {
             Ok(()) => {
-                ui.set_palette(model(current.into_iter().map(swatch)));
-                let message = match single {
-                    Some(c) => format!("Цвет {} добавлен в палитру", c.to_hex()),
-                    None => "Палитра дополнена недостающими цветами комплекта".to_string(),
-                };
-                set_status(&ui, message);
+                let n = current.len();
+                set_working(&ui, current, false);
+                set_status(&ui, format!("Цвета добавлены · {n} из 8"));
             }
             Err(e) => set_status(&ui, e),
         }
     });
-
+    let w = ui.as_weak();
+    ui.on_add_hex(move |hex| {
+        if let (Some(ui), Some(c)) = (w.upgrade(), Rgb::from_hex(&hex)) {
+            ui.invoke_add_list(model(std::iter::once(swatch(c))));
+        }
+    });
     let w = ui.as_weak();
     ui.on_remove_color(move |index| {
         let Some(ui) = w.upgrade() else { return };
-        let colors = ui.get_palette();
-        ui.set_palette(model(
-            colors
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| (i != index as usize).then_some(c)),
-        ));
-        set_status(&ui, "Цвет удалён из палитры");
+        let mut colors: Vec<_> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
+        if (index as usize) < colors.len() {
+            colors.remove(index as usize);
+            set_working(&ui, colors, false);
+            set_status(&ui, "Цвет удалён из палитры");
+        }
     });
 }
 
@@ -1898,6 +2143,7 @@ fn main() -> anyhow::Result<()> {
     let ui = AppWindow::new()?;
     let pending = Arc::new(Mutex::new(None));
     setup_editor(&ui);
+    setup_sphere(&ui);
     match palette::load_saved(&palette::palettes_path()) {
         Ok(saved) => {
             ui.set_saved(rows(&saved));
@@ -1910,6 +2156,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let w = ui.as_weak();
+    collections::setup(&ui);
     ui.on_save_list(move |title, colors| {
         let Some(ui) = w.upgrade() else { return };
         let colors: Vec<Rgb> = colors.iter().map(|s| rgb(&s)).collect();
@@ -2086,6 +2333,22 @@ fn main() -> anyhow::Result<()> {
     let search_runtime: Arc<Mutex<SearchRuntimeState>> =
         Arc::new(Mutex::new(SearchRuntimeState::default()));
     let search_session: Arc<Mutex<Option<SearchSession>>> = Arc::new(Mutex::new(None));
+    {
+        let w = ui.as_weak();
+        let store = ref_results.clone();
+        let runtime = search_runtime.clone();
+        let session = search_session.clone();
+        ui.on_invalidate_search(move || {
+            let Some(ui) = w.upgrade() else { return };
+            clear_search(&ui, &runtime, &session, &store);
+            ui.set_search_message(
+                "Параметры изменились. Нажмите «Найти», чтобы обновить результаты.".into(),
+            );
+            if ui.get_page() == 3 {
+                set_status(&ui, ui.get_search_message());
+            }
+        });
+    }
     let _search_progress_timer = {
         let weak = ui.as_weak();
         let runtime = search_runtime.clone();
@@ -2125,7 +2388,7 @@ fn main() -> anyhow::Result<()> {
             let colors: Vec<Rgb> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
             if colors.is_empty() {
                 ui.set_search_message(
-                    "Рабочая палитра пуста — соберите цвета в «Кругах» или перенесите из «Изображения» кнопкой «В палитру»."
+                    "Рабочая палитра пуста — соберите цвета в «Кругах» или перенесите из «Изображения» кнопкой «Заменить палитру»."
                         .into(),
                 );
                 set_status(
@@ -2149,6 +2412,7 @@ fn main() -> anyhow::Result<()> {
             }
             let keywords = ui.get_search_query().to_string();
             let mode = color_mode(&ui);
+            let prefs = preferences(&ui);
             let token_for_search = if source == 1 { token } else { None };
             let token_version = token_version_state.load(Ordering::SeqCst);
             let theme_index = ui
@@ -2227,6 +2491,7 @@ fn main() -> anyhow::Result<()> {
                         &colors,
                         mode,
                         theme_index,
+                        prefs,
                         &runtime2,
                         gen,
                     ))
@@ -2275,6 +2540,7 @@ fn main() -> anyhow::Result<()> {
                             }
                             ui.set_search_has_more(has_more);
                             *session2.lock().unwrap() = Some(SearchSession {
+                                prefs,
                                 colors: colors.clone(),
                                 mode,
                                 keywords: keywords.clone(),
@@ -2389,7 +2655,7 @@ fn main() -> anyhow::Result<()> {
                 .clamp(0, search::theme_count().saturating_sub(1) as i32)
                 as usize;
             let cur_source = if ui.get_search_source() == 1 { 1 } else { 0 };
-            if cur_colors != sess.colors
+            if cur_colors != sess.colors || preferences(&ui) != sess.prefs
                 || color_mode(&ui) != sess.mode
                 || cur_kw != sess.keywords.trim()
                 || cur_theme != sess.theme_index
@@ -2469,6 +2735,7 @@ fn main() -> anyhow::Result<()> {
                         &sess.colors,
                         sess.mode,
                         sess.theme_index,
+                        sess.prefs,
                         &runtime2,
                         gen,
                     ))
@@ -2661,7 +2928,7 @@ fn main() -> anyhow::Result<()> {
                             );
                             return;
                         }
-                        match copy_rgba_to_clipboard(&rgba) {
+                        match copy_rgba_to_clipboard(&ui,&rgba) {
                             Ok(()) => set_status(
                                 &ui,
                                 format!("Изображение «{title}» скопировано в буфер обмена"),
@@ -2799,6 +3066,7 @@ fn main() -> anyhow::Result<()> {
         ui.on_set_search_theme(move |idx| {
             let Some(ui) = w.upgrade() else { return };
             let idx = idx.clamp(0, search::theme_count().saturating_sub(1) as i32);
+            if idx == ui.get_search_theme() { return; }
             let label = search::theme_by_index(idx as usize).label;
             clear_search(&ui, &runtime, &session, &store);
             ui.set_search_theme(idx);
@@ -2821,6 +3089,7 @@ fn main() -> anyhow::Result<()> {
         ui.on_set_search_source(move |src| {
             let Some(ui) = w.upgrade() else { return };
             let src = if src == 1 { 1 } else { 0 };
+            if src == ui.get_search_source() {return;}
             clear_search(&ui, &runtime, &session, &store);
             ui.set_search_source(src);
             if src == 1 {
@@ -2841,8 +3110,6 @@ fn main() -> anyhow::Result<()> {
         let w = ui.as_weak();
         let state = pinterest_token.clone();
         let version = pinterest_token_version.clone();
-        let runtime = search_runtime.clone();
-        let session = search_session.clone();
         ui.on_save_pinterest_token(move || {
             let Some(ui) = w.upgrade() else { return };
             let token = ui.get_pinterest_token().trim().to_string();
@@ -2850,8 +3117,7 @@ fn main() -> anyhow::Result<()> {
                 Ok(()) => {
                     *state.lock().unwrap() = Some(token);
                     version.fetch_add(1, Ordering::SeqCst);
-                    cancel_search_runtime(&runtime);
-                    *session.lock().unwrap() = None;
+                    ui.invoke_invalidate_search();
                     ui.set_pinterest_has_token(true);
                     ui.set_pinterest_token("".into());
                     ui.set_search_loading(false);
@@ -2874,8 +3140,6 @@ fn main() -> anyhow::Result<()> {
         let w = ui.as_weak();
         let state = pinterest_token.clone();
         let version = pinterest_token_version.clone();
-        let runtime = search_runtime.clone();
-        let session = search_session.clone();
         ui.on_clear_pinterest_token(move || {
             let Some(ui) = w.upgrade() else { return };
             if let Err(e) = search::clear_pinterest_token() {
@@ -2886,8 +3150,7 @@ fn main() -> anyhow::Result<()> {
             }
             *state.lock().unwrap() = None;
             version.fetch_add(1, Ordering::SeqCst);
-            cancel_search_runtime(&runtime);
-            *session.lock().unwrap() = None;
+            ui.invoke_invalidate_search();
             ui.set_pinterest_has_token(false);
             ui.set_pinterest_token("".into());
             ui.set_search_loading(false);
@@ -2917,6 +3180,7 @@ fn main() -> anyhow::Result<()> {
             }
             let target: Vec<Rgb> = ui.get_palette().iter().map(|s| rgb(&s)).collect();
             let mode = color_mode(&ui);
+            let prefs = preferences(&ui);
             let mut detail = String::new();
             let mut job: Option<ClipJob> = None;
             #[cfg(windows)]
@@ -2985,7 +3249,7 @@ fn main() -> anyhow::Result<()> {
                     let img = image::load_from_memory(&bytes)
                         .context("Не удалось распознать изображение (поддерживаются PNG, JPEG, WebP, GIF, BMP)")?
                         .to_rgba8();
-                    manual_ref_result(&img, bytes, link, &target, mode)
+                    manual_ref_result(&img, bytes, link, &target, mode, prefs)
                 })();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     // В7: поздний/отменённый результат вставки не должен менять новую выдачу.
@@ -3021,7 +3285,7 @@ fn main() -> anyhow::Result<()> {
                             *session2.lock().unwrap() = None;
                             ui.set_search_has_more(false);
                             ui.set_search_message(
-                                "Референс из буфера добавлен: палитра извлечена, доступны копирование, сохранение, избранное и перенос в «Круги»."
+                                "Референс из буфера добавлен: палитра извлечена, доступны копирование, сохранение, избранное и перенос в рабочую палитру."
                                     .into(),
                             );
                             set_status(&ui, "Референс из буфера добавлен");
@@ -3158,6 +3422,38 @@ mod tests {
         assert!(preset.colors.iter().all(|c| !c.locked));
         ui.invoke_apply_list(preview.colors);
         assert_eq!(ui.get_page(), 1);
+        ui.set_page(2);
+        ui.set_search_selected(0);
+        ui.set_search_has_more(true);
+        let runtime = Arc::new(Mutex::new(SearchRuntimeState::default()));
+        let generation = reset_search_runtime(&runtime);
+        let pending = runtime.clone();
+        let weak = ui.as_weak();
+        ui.on_invalidate_search(move || {
+            clear_search(
+                &weak.upgrade().unwrap(),
+                &pending,
+                &Mutex::default(),
+                &Mutex::default(),
+            )
+        });
+        let before: Vec<_> = ui.get_palette().iter().map(|s| s.hex).collect();
+        ui.invoke_apply_list(preset.colors);
+        assert_eq!(ui.get_page(), 2);
+        assert_eq!(ui.get_search_selected(), -1);
+        assert!(!ui.get_search_has_more() && !runtime_is_current(&runtime, generation));
+        ui.invoke_undo_palette();
+        assert_eq!(
+            ui.get_palette().iter().map(|s| s.hex).collect::<Vec<_>>(),
+            before
+        );
+        ui.invoke_apply_list(ModelRc::default());
+        assert_eq!(ui.get_palette().row_count(), 0);
+        ui.invoke_undo_palette();
+        assert_eq!(
+            ui.get_palette().iter().map(|s| s.hex).collect::<Vec<_>>(),
+            before
+        );
         ui.invoke_set_hsv(45., 0.4, 0.);
         ui.invoke_pick_wheel(0., -50.5, 100., false);
         assert_eq!(ui.get_hex_text(), "#000000");
@@ -3214,6 +3510,7 @@ mod tests {
         assert_eq!(data.name, "Новое имя");
         let lib = palette::palettes_path();
         assert!(write_export_titled(&lib, "x", &colors).is_err());
+        assert!(write_export_titled(&collections::path(), "x", &colors).is_err());
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3337,11 +3634,30 @@ mod audit_tests {
             None,
             &[Rgb::new(200, 30, 40)],
             search::ColorMode::Object,
+            search::Preferences::default(),
         )
         .unwrap();
         assert_eq!(displayed_score(&result), -1);
         assert_eq!(result.bytes, Some(vec![1, 2]));
         assert!(!result.hit.palette.is_empty());
+    }
+
+    #[test]
+    fn region_maps_reverse_drag_edges_and_original_pixels() {
+        let a = Region {
+            x1: 0.75,
+            x2: 0.25,
+            y1: 1.0,
+            y2: 0.0,
+        };
+        assert_eq!(pixel_bounds(&a, (4000, 1600)), (1000, 0, 2000, 1600));
+        let p = Region {
+            x1: 1.0,
+            x2: 1.0,
+            y1: 1.0,
+            y2: 1.0,
+        };
+        assert_eq!(pixel_bounds(&p, (3, 10)), (2, 9, 1, 1));
     }
 
     #[test]

@@ -24,7 +24,7 @@
 <body>
 <main>
 <h1>Политика конфиденциальности Arronax Colour</h1>
-<p class="date">Дата вступления в силу: 29 декабря 2026 г.</p>
+<p class="date">Дата вступления в силу: 30 декабря 2026 г.</p>
 
 <p>Настоящая политика описывает, как бесплатное настольное приложение <strong>Arronax Colour</strong> для Windows (далее — «приложение») обращается с данными. Приложение распространяется через публичный репозиторий <a href="https://github.com/Ubronies/arronax-colour">Ubronies/arronax-colour</a>. <a href="https://github.com/Ubronies/arronax-colour/blob/main/PRIVACY.en.md">English version</a>.</p>
 
@@ -44,6 +44,7 @@
 <table>
 <tr><th>Что</th><th>Где</th><th>Назначение</th></tr>
 <tr><td>Избранные палитры</td><td><code>%APPDATA%\ArronaxColour\palettes.json</code></td><td>Сохранённые вами палитры и наборы</td></tr>
+<tr><td>Подборки по работам</td><td><code>%APPDATA%\ArronaxColour\collections.json</code></td><td>Названия подборок, палитры, материалы и свет, названия референсов, авторы, лицензии, источники и веб-ссылки без параметров запроса и фрагментов. Сами изображения не сохраняются. После удаления приложения файл остаётся.</td></tr>
 <tr><td>Токен Pinterest (необязательно)</td><td><code>%APPDATA%\ArronaxColour\pinterest-token.txt</code></td><td>Токен, который вы сами ввели для официального Pinterest API; хранится локально в открытом виде (не зашифрован), маскируется при вводе и отправляется только в <code>api.pinterest.com</code> в заголовке <code>Authorization</code>. После удаления приложения файл не стирается автоматически — удалите его кнопкой «Удалить токен» или вручную</td></tr>
 <tr><td>Диагностический лог буфера обмена</td><td><code>%LOCALAPPDATA%\ArronaxColour\clipboard.log</code></td><td>Текст ошибки при неудачной вставке из буфера (например, список форматов или имён не-картинок в буфере); содержимое изображений туда не записывается</td></tr>
 <tr><td>Лог миграции/установки</td><td><code>%LOCALAPPDATA%\ArronaxColour\migration.log</code></td><td>Текст ошибки, если автоматическая миграция/установка не удалась</td></tr>

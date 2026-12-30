@@ -1,6 +1,6 @@
 # Arronax Colour Privacy Policy
 
-**Effective date: December 29, 2026**
+**Effective date: December 30, 2026**
 
 This policy describes how the free Windows desktop application **Arronax Colour** ("the app") handles data. The app is distributed through the public repository [Ubronies/arronax-colour](https://github.com/Ubronies/arronax-colour). [Русская версия](PRIVACY.md).
 
@@ -19,6 +19,7 @@ The app creates no accounts and stores only local files on your PC:
 | Item | Location | Purpose |
 |---|---|---|
 | Favorite palettes | `%APPDATA%\ArronaxColour\palettes.json` | Palettes and sets you saved |
+| Work collections | `%APPDATA%\ArronaxColour\collections.json` | Names, palettes, material and lighting settings, reference titles, authors, licenses, sources and web links without queries or fragments. No image files. Uninstalling the app keeps this file. |
 | Pinterest token (optional) | `%APPDATA%\ArronaxColour\pinterest-token.txt` | Token you entered for the official Pinterest API; stored locally in plain text (unencrypted), masked while typing, and sent only to `api.pinterest.com` in the `Authorization` header. It is not deleted automatically when the app is uninstalled — use "Delete token" or remove the file manually |
 | Clipboard diagnostic log | `%LOCALAPPDATA%\ArronaxColour\clipboard.log` | Error text when pasting from the clipboard fails (e.g. formats or names of non-image files found); image contents are not written there |
 | Migration/install log | `%LOCALAPPDATA%\ArronaxColour\migration.log` | Error text if automatic migration/installation fails |

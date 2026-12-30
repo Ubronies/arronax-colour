@@ -960,10 +960,41 @@ pub enum ColorMode {
 
 pub const NO_OBJECT: &str = "не удалось отделить объект от фона";
 
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Preferences {
+    pub required: Option<Rgb>,
+    pub accent: Option<Rgb>,
+    pub balance: i32,
+}
+
+impl Preferences {
+    pub fn rank(self, color: u8, theme: u8, index: usize) -> u8 {
+        if index == 0 {
+            return color;
+        }
+        let weight = match self.balance {
+            -1 => 35,
+            1 => 90,
+            _ => 65,
+        };
+        ((u32::from(color) * weight + u32::from(theme) * (100 - weight) + 50) / 100) as u8
+    }
+}
+
+#[cfg(test)]
 pub fn analyze_reference(
     img: &image::RgbaImage,
     target: &[Rgb],
     mode: ColorMode,
+) -> Result<(ImageQuality, Vec<Rgb>), &'static str> {
+    analyze_with_preferences(img, target, mode, Preferences::default())
+}
+
+pub fn analyze_with_preferences(
+    img: &image::RgbaImage,
+    target: &[Rgb],
+    mode: ColorMode,
+    prefs: Preferences,
 ) -> Result<(ImageQuality, Vec<Rgb>), &'static str> {
     let mask;
     let region = match mode {
@@ -981,7 +1012,32 @@ pub fn analyze_reference(
         .into_iter()
         .map(|c| c.color)
         .collect();
-    let mut quality = assess_image(region, target, &palette);
+    let primary: Vec<_> = target
+        .iter()
+        .copied()
+        .filter(|c| Some(*c) != prefs.accent || target.len() == 1)
+        .collect();
+    let mut quality = assess_image(region, &primary, &palette);
+    // Та же область и маска, включая мелкие детали, которые не вошли в шесть основных цветов.
+    let support = |c: Rgb| {
+        let lab = c.oklab();
+        samples
+            .iter()
+            .map(|&p| ((0.12 - dist(p, lab)) / 0.075).clamp(0.0, 1.0))
+            .sum::<f32>()
+            / samples.len() as f32
+    };
+    quality.missing_required = prefs.required.is_some_and(|c| support(c) < 0.025);
+    if let Some(accent) = prefs.accent {
+        let bonus = (support(accent) / 0.015).min(1.0);
+        quality.match_score = (quality.match_score as f32 + 10.0 * bonus)
+            .round()
+            .min(100.0) as u8;
+    }
+    if quality.missing_required {
+        quality.match_score = 0;
+    }
+    quality.balance = prefs.balance;
     (quality.width, quality.height) = img.dimensions();
     Ok((quality, palette))
 }
@@ -998,6 +1054,8 @@ pub struct ImageQuality {
     pub colorful_share: f32,
     pub dominant_share: f32,
     pub match_score: u8,
+    missing_required: bool,
+    balance: i32,
     matching_colors: usize,
     requested_colors: usize,
 }
@@ -1123,7 +1181,15 @@ pub fn image_reject_reason(
         .div_ceil(2)
         .max(2)
         .min(q.requested_colors);
-    if !target.is_empty() && (q.match_score < 40 || q.matching_colors < needed) {
+    if q.missing_required {
+        return Some("нет обязательного оттенка");
+    }
+    let minimum = match q.balance {
+        -1 => 32,
+        1 => 50,
+        _ => 40,
+    };
+    if !target.is_empty() && (q.match_score < minimum || q.matching_colors < needed) {
         return Some("слабое совпадение с палитрой");
     }
     if !from_furry_gallery && q.white_fraction > 0.52 {
@@ -1147,21 +1213,11 @@ pub fn image_reject_reason(
     None
 }
 
-/// Итоговая оценка: для темы 65% палитра + 35% тема, для «Все» — только палитра.
-pub fn combined_rank(palette_score: u8, theme_score: u8, theme_index: usize) -> u8 {
-    let rank = if theme_index == 0 {
-        palette_score as f32
-    } else {
-        palette_score as f32 * 0.65 + theme_score as f32 * 0.35
-    };
-    rank.round().clamp(1.0, 100.0) as u8
-}
-
 /// Итоговое ранжирование списка результатов (используется в тестах и как эталон).
 #[cfg(test)]
 pub fn apply_final_ranking(hits: &mut [SearchHit], theme_index: usize) {
     for hit in hits.iter_mut() {
-        hit.rank_score = combined_rank(hit.score, hit.theme_score, theme_index);
+        hit.rank_score = Preferences::default().rank(hit.score, hit.theme_score, theme_index);
     }
     hits.sort_by_key(|h| std::cmp::Reverse(h.rank_score));
 }
@@ -3006,6 +3062,56 @@ mod tests {
         }
         assert!(text_reject_reason(0, "Funny meme face", &[], "", "").is_some());
         assert!(text_reject_reason(0, "Red fox portrait", &["fox".into()], "", "").is_none());
+    }
+
+    #[test]
+    fn roles_use_visible_pixels_and_preserve_theme_priority() {
+        let red = Rgb::new(220, 20, 20);
+        let blue = Rgb::new(30, 40, 220);
+        let prefs = Preferences {
+            required: Some(red),
+            accent: Some(blue),
+            balance: 0,
+        };
+        let mut img = image::RgbaImage::from_fn(320, 240, |x, _| {
+            if x < 200 {
+                image::Rgba([220, 20, 20, 255])
+            } else {
+                image::Rgba([40, 200, 40, 255])
+            }
+        });
+        let score = |img: &image::RgbaImage, p| {
+            analyze_with_preferences(img, &[red, blue], ColorMode::Scene, p)
+                .unwrap()
+                .0
+        };
+        let old = score(&img, prefs);
+        assert!(image_reject_reason(&old, &[red, blue], false).is_none());
+        assert!(
+            score(
+                &img,
+                Preferences {
+                    required: Some(blue),
+                    ..Default::default()
+                }
+            )
+            .missing_required
+        );
+        for (x, _, p) in img.enumerate_pixels_mut() {
+            if x >= 312 {
+                *p = image::Rgba([30, 40, 220, 255]);
+            }
+        }
+        assert!(score(&img, prefs).match_score > old.match_score);
+        assert!(
+            Preferences {
+                balance: -1,
+                ..prefs
+            }
+            .rank(50, 90, 1)
+                > prefs.rank(50, 90, 1)
+        );
+        assert_eq!(prefs.rank(50, 90, 0), 50);
     }
 
     #[test]
