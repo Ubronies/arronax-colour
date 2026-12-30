@@ -373,8 +373,10 @@ fn setup_anatomy(ui: &AppWindow) {
             let _ = tx.send(());
         })
     };
+    let last_frame: Arc<Mutex<Option<image::RgbaImage>>> = Arc::new(Mutex::new(None));
     {
         let weak = ui.as_weak();
+        let last_frame = last_frame.clone();
         std::thread::spawn(move || {
             for () in rx {
                 let Some(req) = latest.lock().unwrap().take() else {
@@ -388,6 +390,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     req.selected,
                     620,
                 );
+                *last_frame.lock().unwrap() = Some(img.clone());
                 if weak
                     .upgrade_in_event_loop(move |ui| ui.set_anatomy_frame(rgba_to_slint(&img)))
                     .is_err()
@@ -622,6 +625,7 @@ fn setup_anatomy(ui: &AppWindow) {
         {
             let rt = runtime.clone();
             let refresh = refresh.clone();
+            let w = w.clone();
             ui.on_anatomy_reset_pose(move || {
                 {
                     let mut rt = rt.lock().unwrap();
@@ -630,6 +634,58 @@ fn setup_anatomy(ui: &AppWindow) {
                 refresh(0.0);
                 if let Some(ui) = w.upgrade() {
                     set_status(&ui, "Поза сброшена");
+                }
+            });
+        }
+        {
+            let w = w.clone();
+            let last_frame = last_frame.clone();
+            ui.on_anatomy_copy_snapshot(move || {
+                let Some(ui) = w.upgrade() else { return };
+                let frame = last_frame.lock().unwrap().clone();
+                let Some(img) = frame else {
+                    set_status(&ui, "Кадр ещё не готов");
+                    return;
+                };
+                match copy_rgba_to_clipboard(&ui, &img) {
+                    Ok(()) => set_status(&ui, "Кадр анатомии скопирован в буфер"),
+                    Err(e) => set_status(&ui, format!("Не удалось скопировать кадр: {e:#}")),
+                }
+            });
+        }
+        {
+            let w = w.clone();
+            let last_frame = last_frame.clone();
+            ui.on_anatomy_save_snapshot(move || {
+                let Some(ui) = w.upgrade() else { return };
+                let frame = last_frame.lock().unwrap().clone();
+                let Some(img) = frame else {
+                    set_status(&ui, "Кадр ещё не готов");
+                    return;
+                };
+                let Some(mut path) = rfd::FileDialog::new()
+                    .add_filter("PNG", &["png"])
+                    .set_file_name("arronax-anatomy.png")
+                    .save_file()
+                else {
+                    return;
+                };
+                if path.extension().is_none() {
+                    path.set_extension("png");
+                }
+                let mut bytes = Vec::new();
+                let res = (|| -> anyhow::Result<()> {
+                    image::DynamicImage::ImageRgba8(img)
+                        .write_to(
+                            &mut std::io::Cursor::new(&mut bytes),
+                            image::ImageFormat::Png,
+                        )
+                        .context("Не удалось закодировать PNG")?;
+                    save_image_file(&path, &bytes)
+                })();
+                match res {
+                    Ok(()) => set_status(&ui, format!("Кадр сохранён: {}", path.display())),
+                    Err(e) => set_status(&ui, format!("Не удалось сохранить кадр: {e:#}")),
                 }
             });
         }

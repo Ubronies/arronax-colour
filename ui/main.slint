@@ -595,6 +595,8 @@ export component AppWindow inherits Window {
     callback anatomy-step-bone(int);
     callback anatomy-set-rotation(float, float, float);
     callback anatomy-reset-pose();
+    callback anatomy-copy-snapshot();
+    callback anatomy-save-snapshot();
     in-out property <string> search-tags;
     in-out property <int> search-threshold: 40;
     in property <[string]> saved-tags;
@@ -1782,6 +1784,11 @@ export component AppWindow inherits Window {
                             size: 34px; width: 314px; primary: true;
                             checkable: true; selected: root.anatomy-playing;
                             clicked => { root.anatomy-toggle-play(); }
+                        }
+                        HorizontalLayout {
+                            height: 32px; spacing: 6px;
+                            Action { label: "Копировать кадр"; size: 32px; width: 154px; clicked => { root.anatomy-copy-snapshot(); } }
+                            Action { label: "Сохранить PNG"; size: 32px; width: 154px; clicked => { root.anatomy-save-snapshot(); } }
                         }
                         Hint { text: "Перетаскивайте модель для поворота, колесо мыши — масштаб."; wrap: word-wrap; }
                     }
