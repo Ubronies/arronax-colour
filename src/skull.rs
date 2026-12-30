@@ -221,14 +221,19 @@ fn apply(m: M3, v: V) -> V {
     )
 }
 
-/// Нормализованная модель: вершины центрированы и вписаны в куб [-1, 1].
+/// Нормализованная модель: вершины центрированы и вписаны в куб [-1, 1],
+/// грани хранятся индексами (чтобы не считать поворот и проекцию по три раза на грань).
 #[derive(Clone, Debug)]
 pub struct SkullMesh {
-    triangles: Vec<([V; 3], V)>,
+    vertices: Vec<V>,
+    normals: Vec<V>,
+    faces: Vec<[usize; 3]>,
+    /// Можно ли отсекать обратные грани (у модели согласованы нормали).
+    cull: bool,
 }
 
 pub fn parse_obj(text: &str) -> Result<SkullMesh> {
-    let mut verts: Vec<V> = Vec::new();
+    let mut raw: Vec<V> = Vec::new();
     let mut faces: Vec<[usize; 3]> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -237,7 +242,7 @@ pub fn parse_obj(text: &str) -> Result<SkullMesh> {
             let x: f32 = it.next().context("нет x")?.parse()?;
             let y: f32 = it.next().context("нет y")?.parse()?;
             let z: f32 = it.next().context("нет z")?.parse()?;
-            verts.push(V(x, y, z));
+            raw.push(V(x, y, z));
         } else if let Some(rest) = line.strip_prefix("f ") {
             let idx: Vec<usize> = rest
                 .split_whitespace()
@@ -249,10 +254,10 @@ pub fn parse_obj(text: &str) -> Result<SkullMesh> {
             }
         }
     }
-    anyhow::ensure!(!verts.is_empty() && !faces.is_empty(), "в OBJ нет граней");
+    anyhow::ensure!(!raw.is_empty() && !faces.is_empty(), "в OBJ нет граней");
     let mut min = V(f32::INFINITY, f32::INFINITY, f32::INFINITY);
     let mut max = V(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for v in &verts {
+    for v in &raw {
         min = V(min.0.min(v.0), min.1.min(v.1), min.2.min(v.2));
         max = V(max.0.max(v.0), max.1.max(v.1), max.2.max(v.2));
     }
@@ -262,17 +267,47 @@ pub fn parse_obj(text: &str) -> Result<SkullMesh> {
         .max(max.2 - min.2)
         .max(0.0001);
     let scale = 2.0 / max_dim;
-    let norm = |v: V| v.sub(center).mul(scale);
-    let mut triangles = Vec::with_capacity(faces.len());
+    let vertices: Vec<V> = raw.iter().map(|v| v.sub(center).mul(scale)).collect();
+    let mut faces_keep = Vec::with_capacity(faces.len());
+    let mut face_normals = Vec::with_capacity(faces.len());
     for [a, b, c] in faces {
-        let (Some(&va), Some(&vb), Some(&vc)) = (verts.get(a), verts.get(b), verts.get(c)) else {
+        let (Some(&va), Some(&vb), Some(&vc)) = (vertices.get(a), vertices.get(b), vertices.get(c))
+        else {
             continue;
         };
-        let p = [norm(va), norm(vb), norm(vc)];
-        let n = p[1].sub(p[0]).cross(p[2].sub(p[0])).norm();
-        triangles.push((p, n));
+        let n = vb.sub(va).cross(vc.sub(va)).norm();
+        faces_keep.push([a, b, c]);
+        face_normals.push(n);
     }
-    Ok(SkullMesh { triangles })
+    anyhow::ensure!(!faces_keep.is_empty(), "в OBJ нет корректных граней");
+    // Согласованность нормалей: наружу или внутрь смотрит большинство граней.
+    let mut outward = 0i32;
+    let mut inward = 0i32;
+    for ([a, b, c], n) in faces_keep.iter().zip(face_normals.iter()) {
+        let centroid = vertices[*a]
+            .add(vertices[*b])
+            .add(vertices[*c])
+            .mul(1.0 / 3.0);
+        if n.dot(centroid) >= 0.0 {
+            outward += 1;
+        } else {
+            inward += 1;
+        }
+    }
+    let total = (outward + inward).max(1) as f32;
+    let sign = if inward as f32 / total >= 0.8 && outward < inward {
+        -1.0
+    } else {
+        1.0
+    };
+    let _ = outward;
+    let normals: Vec<V> = face_normals.iter().map(|n| n.mul(sign)).collect();
+    Ok(SkullMesh {
+        vertices,
+        normals,
+        faces: faces_keep,
+        cull: false,
+    })
 }
 
 pub fn load_obj(path: &Path) -> Result<SkullMesh> {
@@ -281,8 +316,8 @@ pub fn load_obj(path: &Path) -> Result<SkullMesh> {
     parse_obj(&text)
 }
 
-/// Рендер черепа в фиксированную камеру спереди; поворот модели задают `rotation`
-/// (Эйлер XYZ в градусах, как в x6ud), `zoom` — приближение.
+/// Рендер черепа в фиксированную камеру спереди. Поворот модели — эйлер XYZ
+/// (как `Object3D.rotation` в Three.js/x6ud), `zoom` — приближение.
 pub fn render_skull(
     mesh: &SkullMesh,
     rotation: [f32; 3],
@@ -291,9 +326,10 @@ pub fn render_skull(
 ) -> image::RgbaImage {
     let size = size.clamp(128, 1024);
     let half = size as f32 * 0.5;
+    // Three.js Euler order 'XYZ': R = Rx * Ry * Rz.
     let rot = mul3(
-        rot_z(rotation[2]),
-        mul3(rot_y(rotation[1]), rot_x(rotation[0])),
+        rot_x(rotation[0]),
+        mul3(rot_y(rotation[1]), rot_z(rotation[2])),
     );
     let dist = 2.9 / zoom.clamp(0.5, 3.0);
     let f = 1.0 / (45f32.to_radians() * 0.5).tan();
@@ -301,33 +337,48 @@ pub fn render_skull(
     let mut depth = vec![f32::INFINITY; (size * size) as usize];
     let light = V(0.35, 0.65, 0.67).norm();
     let fill = V(-0.5, 0.25, 0.83).norm();
-    let project = |p: V| -> Option<(f32, f32, f32)> {
+
+    let mut screen: Vec<Option<(f32, f32, f32)>> = Vec::with_capacity(mesh.vertices.len());
+    let mut world: Vec<V> = Vec::with_capacity(mesh.vertices.len());
+    for v in &mesh.vertices {
+        let p = apply(rot, *v);
+        world.push(p);
         let z = dist - p.2;
         if z <= 0.05 {
-            return None;
+            screen.push(None);
+        } else {
+            screen.push(Some((
+                half + p.0 * f / z * half,
+                half - p.1 * f / z * half,
+                z,
+            )));
         }
-        Some((half + p.0 * f / z * half, half - p.1 * f / z * half, z))
-    };
-    for (p, n) in &mesh.triangles {
-        let rp = [apply(rot, p[0]), apply(rot, p[1]), apply(rot, p[2])];
-        let rn = apply(rot, *n);
-        // Двусторонний свет: модель может иметь любую ориентацию граней.
-        let facing = if rn.2 > 0.0 { rn } else { rn.mul(-1.0) };
-        let shade =
-            (0.26 + 0.64 * facing.dot(light).max(0.0) + 0.18 * facing.dot(fill).max(0.0)).min(1.1);
-        let Some((sx0, sy0, z0)) = project(rp[0]) else {
+    }
+    let view = V(0.0, 0.0, dist);
+    for (face, normal) in mesh.faces.iter().zip(mesh.normals.iter()) {
+        let (Some(p0), Some(p1), Some(p2)) = (screen[face[0]], screen[face[1]], screen[face[2]])
+        else {
             continue;
         };
-        let Some((sx1, sy1, z1)) = project(rp[1]) else {
-            continue;
-        };
-        let Some((sx2, sy2, z2)) = project(rp[2]) else {
-            continue;
-        };
+        let (sx0, sy0, z0) = p0;
+        let (sx1, sy1, z1) = p1;
+        let (sx2, sy2, z2) = p2;
         let area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
         if area.abs() < 0.02 {
             continue;
         }
+        let rn = apply(rot, *normal);
+        let centroid = world[face[0]]
+            .add(world[face[1]])
+            .add(world[face[2]])
+            .mul(1.0 / 3.0);
+        let view_dir = view.sub(centroid);
+        let facing = rn.dot(view_dir);
+        if mesh.cull && facing <= 0.0 {
+            continue;
+        }
+        let rn = if facing >= 0.0 { rn } else { rn.mul(-1.0) };
+        let shade = (0.26 + 0.64 * rn.dot(light).max(0.0) + 0.18 * rn.dot(fill).max(0.0)).min(1.1);
         let min_x = sx0.min(sx1).min(sx2).floor().max(0.0) as i32;
         let max_x = sx0.max(sx1).max(sx2).ceil().min(size as f32 - 1.0) as i32;
         let min_y = sy0.min(sy1).min(sy2).floor().max(0.0) as i32;
@@ -426,7 +477,7 @@ mod tests {
     fn obj_parses_and_renders_a_triangle() {
         let obj = "v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3\n";
         let mesh = parse_obj(obj).unwrap();
-        assert_eq!(mesh.triangles.len(), 1);
+        assert_eq!(mesh.faces.len(), 1);
         let img = render_skull(&mesh, [0.0, 0.0, 0.0], 1.0, 128);
         assert_eq!(img.dimensions(), (128, 128));
         let lit = img

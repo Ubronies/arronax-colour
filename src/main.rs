@@ -833,6 +833,7 @@ fn setup_skull(ui: &AppWindow) {
         search_generation: 0,
     }));
     ui.set_skull_photos(model(std::iter::empty::<SkullPhoto>()));
+    ui.set_skull_row_count(0);
     {
         let st = state.lock().unwrap();
         skull_state_labels(ui, &st);
@@ -860,7 +861,7 @@ fn setup_skull(ui: &AppWindow) {
                 let Some((mesh, rotation, zoom)) = latest.lock().unwrap().take() else {
                     continue;
                 };
-                let img = skull::render_skull(&mesh, rotation, zoom, 520);
+                let img = skull::render_skull(&mesh, rotation, zoom, 360);
                 if weak
                     .upgrade_in_event_loop(move |ui| ui.set_skull_frame(rgba_to_slint(&img)))
                     .is_err()
@@ -892,8 +893,8 @@ fn setup_skull(ui: &AppWindow) {
         ui.on_skull_orbit(move |dx, dy| {
             {
                 let mut st = state.lock().unwrap();
+                st.rotation[0] = (st.rotation[0] + dy * 0.6 + 180.0).rem_euclid(360.0) - 180.0;
                 st.rotation[1] = (st.rotation[1] + dx * 0.6 + 180.0).rem_euclid(360.0) - 180.0;
-                st.rotation[0] = (st.rotation[0] + dy * 0.6).clamp(-180.0, 180.0);
             }
             if let Some(ui) = w.upgrade() {
                 skull_state_labels(&ui, &state.lock().unwrap());
@@ -1065,6 +1066,7 @@ fn setup_skull(ui: &AppWindow) {
             ui.set_skull_searching(true);
             ui.set_skull_message(format!("Подбираем фото по ракурсу… ({} кандидатов)", matches.len()).into());
             ui.set_skull_photos(model(std::iter::empty::<SkullPhoto>()));
+            ui.set_skull_row_count(0);
             let weak = w.clone();
             let state_bg = state.clone();
             std::thread::spawn(move || {
@@ -1150,7 +1152,9 @@ fn setup_skull(ui: &AppWindow) {
                         .collect();
                     let shown = photos.len();
                     ui.set_skull_searching(false);
+                    let rows = shown.div_ceil(4) as i32;
                     ui.set_skull_photos(model(photos.into_iter()));
+                    ui.set_skull_row_count(rows);
                     let msg = format!(
                         "Показано {shown} фото, ближайших по ракурсу (всего в базе {total} размеченных фото)."
                     );
