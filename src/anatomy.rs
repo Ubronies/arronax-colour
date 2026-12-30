@@ -867,6 +867,57 @@ mod tests {
     }
 
     #[test]
+    fn bundled_animals_have_connected_rigs_and_looping_motion() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_dir() || path.ends_with("demo") {
+                continue;
+            }
+            let text = std::fs::read_to_string(path.join("meta.json")).unwrap();
+            let rig: Rig = serde_json::from_str(&text).unwrap();
+            assert!(path.ends_with(&rig.id));
+            let mut ids = std::collections::HashSet::new();
+            for (i, bone) in rig.bones.iter().enumerate() {
+                // World transforms are computed in file order.
+                assert_eq!(bone.parent.is_none(), i == 0, "{}", bone.id);
+                if let Some(parent) = &bone.parent {
+                    assert!(ids.contains(parent), "{}", bone.id);
+                }
+                assert!(ids.insert(bone.id.clone()) && bone.length > 0. && bone.radius > 0.);
+            }
+            assert!(!rig.muscles.is_empty() && rig.animations.len() >= 2);
+            for muscle in &rig.muscles {
+                assert!(ids.contains(&muscle.bone) && muscle.radii.iter().all(|r| *r > 0.));
+            }
+            for (i, clip) in rig.animations.iter().enumerate() {
+                assert!(clip.r#loop && clip.duration > 0. && !clip.tracks.is_empty());
+                for track in &clip.tracks {
+                    let frames = &track.frames;
+                    assert!(ids.contains(&track.bone) && frames.len() >= 3);
+                    assert!(frames.windows(2).all(|pair| pair[0][0] < pair[1][0]));
+                    let last = frames.last().unwrap();
+                    assert_eq!((frames[0][0], last[0]), (0., clip.duration));
+                    assert_eq!(frames[0][1..], last[1..]);
+                }
+                assert_ne!(
+                    rig.sample_animation(i, 0.),
+                    rig.sample_animation(i, clip.duration / 4.)
+                );
+            }
+            let pose = Pose::for_rig(&rig);
+            for layer in [Layer::Skeleton, Layer::Muscles] {
+                let img = render(&rig, &pose, Camera::default(), layer, None, 160);
+                assert!(
+                    img.pixels().filter(|p| p[0] > 80).count() > 50,
+                    "{}",
+                    rig.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn picking_finds_bones_under_cursor() {
         let rig = demo();
         let pose = Pose::for_rig(&rig);

@@ -40,6 +40,7 @@ Name: "desktopicon"; Description: "Создать ярлык на рабочем
 
 [Files]
 Source: "..\publish\release\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\anatomy\*.json"; DestDir: "{app}\assets\anatomy"; Flags: ignoreversion recursesubdirs
 Source: "..\assets\skull-search\models\*.obj"; DestDir: "{app}\assets\skull-search\models"; Flags: ignoreversion
 Source: "..\assets\skull-search\LICENSE-x6ud-MIT.txt"; DestDir: "{app}\assets\skull-search"; Flags: ignoreversion
 

@@ -336,6 +336,12 @@ fn setup_anatomy(ui: &AppWindow) {
         .and_then(|exe| exe.parent().map(|dir| dir.join("assets").join("anatomy")))
         .map(|dir| anatomy::load_rigs(&dir))
         .unwrap_or_default();
+    #[cfg(debug_assertions)]
+    if rigs.is_empty() {
+        rigs = anatomy::load_rigs(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy"),
+        );
+    }
     if rigs.is_empty() {
         if let Ok(rig) =
             serde_json::from_str::<anatomy::Rig>(include_str!("../assets/anatomy/demo/meta.json"))
