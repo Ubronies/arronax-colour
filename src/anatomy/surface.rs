@@ -12,6 +12,7 @@ pub(super) enum Shape {
     Ilium,
     Sacrum,
     Rib,
+    Cartilage,
     Spine,
     Claw,
     Hoof,
@@ -31,6 +32,7 @@ pub(super) struct Head {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct HeadMesh {
     vertices: Vec<(usize, Vec3)>,
+    normals: Vec<Vec3>,
     faces: Vec<[usize; 3]>,
 }
 
@@ -81,7 +83,7 @@ impl Head {
         let rest = world_transforms(rig, &Pose::default());
         let basis = xf_mul(rest[skull], rot_x(self.tilt - 90.), self.center.into());
         let [w, h, l] = self.scale;
-        let vertices = points
+        let vertices: Vec<_> = points
             .into_iter()
             .zip(owners)
             .map(|([x, y, z], i)| {
@@ -89,13 +91,28 @@ impl Head {
                 (i, rest[i].local(p))
             })
             .collect();
-        Ok(HeadMesh { vertices, faces })
+        let mut normals = vec![Vec3::default(); count];
+        for &[a, b, c] in &faces {
+            // Каждая грань комплектных OBJ целиком принадлежит одной кости.
+            let p = vertices[a].1;
+            let n = vertices[b].1.sub(p).cross(vertices[c].1.sub(p));
+            for i in [a, b, c] {
+                normals[i] = normals[i].add(n);
+            }
+        }
+        normals.iter_mut().for_each(|n| *n = n.norm());
+        Ok(HeadMesh {
+            vertices,
+            normals,
+            faces,
+        })
     }
 }
 
 const IVORY: [f32; 3] = [0.96, 0.88, 0.72];
 const ACCENT: [f32; 3] = [0.42, 1., 0.87];
-const TENDON: [f32; 3] = [0.9, 0.72, 0.58];
+const TENDON: [f32; 3] = [0.96, 0.81, 0.68];
+const CARTILAGE: [f32; 3] = [0.72, 0.83, 0.83];
 const REDS: [[f32; 3]; 4] = [
     [0.86, 0.29, 0.21],
     [0.69, 0.18, 0.15],
@@ -113,10 +130,26 @@ impl Surface<'_> {
     // Сечения: центр в локальных осях, две полуоси. Нормали учитывают
     // продольный изгиб и сужение у мест прикрепления.
     fn sweep(&mut self, xf: Xf, sections: &[(Vec3, f32, f32)], sides: usize, muscle: bool) {
+        self.sweep_bound(xf, sections, sides, muscle, &[]);
+    }
+
+    fn sweep_bound(
+        &mut self,
+        xf: Xf,
+        sections: &[(Vec3, f32, f32)],
+        sides: usize,
+        muscle: bool,
+        bindings: &[(usize, Vec3)],
+    ) {
         let axis = mat_vec(xf.r, Vec3(1., 0., 0.));
+        let mut circle = [(0., 0.); 16];
+        for (j, p) in circle[..sides].iter_mut().enumerate() {
+            *p = (std::f32::consts::TAU * j as f32 / sides as f32).sin_cos();
+        }
         let mut prev = [(Vec3::default(), Vec3::default()); 16];
         let mut ring = prev;
         for (i, &(p, w, h)) in sections.iter().enumerate() {
+            let (owner, axis) = bindings.get(i).copied().unwrap_or((self.bone, axis));
             let (a, aw, ah) = sections[i.saturating_sub(1)];
             let (b, bw, bh) = sections[(i + 1).min(sections.len() - 1)];
             let d = mat_vec(xf.r, b.sub(a));
@@ -124,7 +157,7 @@ impl Surface<'_> {
             let x = d.cross(z).norm();
             let center = xf_point(xf, p);
             for (j, point) in ring[..sides].iter_mut().enumerate() {
-                let (s, c) = (std::f32::consts::TAU * j as f32 / sides as f32).sin_cos();
+                let (s, c) = circle[j];
                 let along = d.add(x.mul(c * (bw - aw))).add(z.mul(s * (bh - ah)));
                 let tangent = z.mul(c * h.max(1e-6)).sub(x.mul(s * w.max(1e-6)));
                 *point = (
@@ -136,11 +169,11 @@ impl Surface<'_> {
                 for j in 0..sides {
                     let k = (j + 1) % sides;
                     let mut color = self.color;
-                    if muscle && color != ACCENT {
+                    if muscle && color != ACCENT && bindings.is_empty() {
                         let t = if i == 1 || i + 1 == sections.len() {
-                            0.85
+                            0.67
                         } else if i == 2 || i + 2 == sections.len() {
-                            0.32
+                            0.18
                         } else {
                             0.
                         };
@@ -157,7 +190,7 @@ impl Surface<'_> {
                             p: face.map(|v| v.0),
                             n: face.map(|v| v.1),
                             c: color,
-                            bone: self.bone,
+                            bone: owner,
                             fibers: (muscle && self.color != TENDON).then_some(uv),
                         });
                     }
@@ -202,6 +235,12 @@ impl Surface<'_> {
         // Продольные профили в долях длины и радиуса. У лопатки и таза
         // расширяется пластина, у трубчатой кости — суставные концы.
         let profile: &[[f32; 4]] = match bone.shape {
+            Cartilage | Rib => &[
+                [-0.06, 0.65, 0.68, 0.],
+                [0.12, 1., 0.91, 0.],
+                [0.6, 0.88, 0.73, 0.18],
+                [1.05, 0.79, 0.68, 0.],
+            ],
             Blade => &[
                 [0., 0., 0.5, 0.],
                 [0.03, 0.3, 2.1, 0.],
@@ -288,15 +327,32 @@ impl Surface<'_> {
         }
         self.sweep(xf, &sections[..profile.len()], 10, false);
         if matches!(bone.shape, Vertebra | Caudal) {
-            let span = if bone.shape == Vertebra { 2.1 } else { 1.26 };
+            let [span, height] = bone
+                .processes
+                .unwrap_or([if bone.shape == Vertebra { 2.1 } else { 1.26 }, 0.]);
+            if height > 0. {
+                let arch = xf_mul(xf, rot_x(-90.), Vec3(0., l * 0.52, -0.42 * r));
+                self.sweep(
+                    arch,
+                    &[
+                        (Vec3::default(), r * 0.81, l * 0.41),
+                        (Vec3(0., r * 0.54, 0.), r * 0.63, l * 0.45),
+                        (Vec3(0., r * height * 0.78, -l * 0.11), r * 0.22, l * 0.3),
+                        (Vec3(0., r * height, -l * 0.16), r * 0.17, l * 0.24),
+                        (Vec3(0., r * height * 1.04, -l * 0.16), 0., 0.),
+                    ],
+                    7,
+                    false,
+                );
+            }
             for side in [-1., 1.] {
                 let base = xf_mul(xf, rot_z(side * 73.), Vec3(0., l * 0.38, -0.39 * r));
                 self.sweep(
                     base,
                     &[
                         (Vec3::default(), l * 0.32, r * 0.48),
-                        (Vec3(0., r * span * 0.72, -r * 0.21), l * 0.19, r * 0.28),
-                        (Vec3(0., r * span, -r * 0.33), l * 0.04, r * 0.08),
+                        (Vec3(0., r * span * 0.72, -r * 0.21), l * 0.27, r * 0.22),
+                        (Vec3(0., r * span, -r * 0.33), l * 0.16, r * 0.08),
                     ],
                     6,
                     false,
@@ -338,12 +394,23 @@ pub(super) fn build_mesh(
     selected: Option<usize>,
 ) -> (Vec<Tri>, usize) {
     let mut tris = Vec::with_capacity(rig.bones.len() * 140 + rig.muscles.len() * 200);
-    if layer != Layer::Muscles {
+    {
         for (i, bone) in rig.bones.iter().enumerate() {
+            if layer == Layer::Muscles
+                && !matches!(bone.shape, Shape::Claw | Shape::Hoof | Shape::Head)
+            {
+                continue;
+            }
             if bone.shape == Shape::Head && rig.head_mesh.is_some() {
                 continue;
             }
-            let color = if selected == Some(i) { ACCENT } else { IVORY };
+            let color = if selected == Some(i) {
+                ACCENT
+            } else if bone.shape == Shape::Cartilage {
+                CARTILAGE
+            } else {
+                IVORY
+            };
             Surface {
                 tris: &mut tris,
                 bone: i,
@@ -355,11 +422,11 @@ pub(super) fn build_mesh(
             let points: Vec<_> = head
                 .vertices
                 .iter()
-                .map(|&(i, p)| xf_point(world[i], p))
+                .zip(&head.normals)
+                .map(|(&(i, p), &n)| (xf_point(world[i], p), mat_vec(world[i].r, n)))
                 .collect();
             for &face in &head.faces {
-                let p = face.map(|i| points[i]);
-                let n = p[1].sub(p[0]).cross(p[2].sub(p[0])).norm();
+                let p = face.map(|i| points[i].0);
                 let bone = head.vertices[face[0]].0;
                 let c = if selected == Some(bone) {
                     ACCENT
@@ -368,7 +435,7 @@ pub(super) fn build_mesh(
                 };
                 tris.push(Tri {
                     p,
-                    n: [n; 3],
+                    n: face.map(|i| points[i].1),
                     c,
                     bone,
                     fibers: None,
@@ -382,6 +449,33 @@ pub(super) fn build_mesh(
             let Some(i) = rig.bone_index(&m.bone) else {
                 continue;
             };
+            if !m.sections.is_empty() {
+                let mut sections = Vec::with_capacity(m.sections.len());
+                let mut bindings = Vec::with_capacity(m.sections.len());
+                for (id, offset, w, h) in &m.sections {
+                    let Some(k) = rig.bone_index(id) else { break };
+                    sections.push((xf_point(world[k], (*offset).into()), *w, *h));
+                    bindings.push((k, mat_vec(world[k].r, Vec3(1., 0., 0.))));
+                }
+                if sections.len() == m.sections.len() {
+                    Surface {
+                        tris: &mut tris,
+                        bone: i,
+                        color: [0.69, 0.215, 0.17],
+                    }
+                    .sweep_bound(
+                        Xf {
+                            r: rot_x(0.),
+                            p: Vec3::default(),
+                        },
+                        &sections,
+                        16,
+                        true,
+                        &bindings,
+                    );
+                }
+                continue;
+            }
             let xf = xf_mul(world[i], euler(m.rest), m.offset.into());
             let [w, l, h] = m.radii.map(|v| v.abs().max(0.0005));
             let start = xf_point(xf, Vec3(0., -l, 0.));
@@ -405,7 +499,7 @@ pub(super) fn build_mesh(
             let profile = if m.tendon {
                 [0., 0.7, 0.88, 0.96, 1., 0.9, 0.86, 0.7, 0.]
             } else {
-                [0., 0.36, 0.78, 1., 0.94, 0.69, 0.32, 0.14, 0.]
+                [0., 0.46, 0.81, 0.98, 1., 0.83, 0.53, 0.24, 0.]
             };
             let sections = std::array::from_fn::<_, 9, _>(|k| {
                 let t = [0., 0.06, 0.18, 0.36, 0.54, 0.72, 0.86, 0.95, 1.][k];
@@ -509,16 +603,32 @@ fn head_parts_and_muscle_attachments_follow_the_rig() {
             let (tris, split) = build_mesh(rig, &world, Layer::Both, None);
             assert!(split > head.faces.len() && tris.len() > split);
             assert!(tris.iter().all(|t| t.p.iter().all(|p| p.len().is_finite())));
-            for (j, m) in rig.muscles.iter().enumerate() {
+            let mut cursor = split;
+            for m in &rig.muscles {
+                if rig.bone_index(&m.bone).is_none() {
+                    continue;
+                }
+                let count = if m.sections.is_empty() {
+                    8 * 14 * 2
+                } else {
+                    if m.sections
+                        .iter()
+                        .any(|(id, _, _, _)| rig.bone_index(id).is_none())
+                    {
+                        continue;
+                    }
+                    m.sections.len().saturating_sub(1) * 16 * 2
+                };
                 if let Some((other, offset)) = &m.insertion {
                     let end = xf_point(world[rig.bone_index(other).unwrap()], (*offset).into());
-                    let endpoint = tris[split + (j + 1) * 8 * 14 * 2 - 1].p[1];
+                    let endpoint = tris[cursor + count - 1].p[1];
                     assert!(
                         endpoint.sub(end).len() < m.radii[0].max(m.radii[2]) * 0.05,
                         "{id} {}",
                         m.name
                     );
                 }
+                cursor += count;
             }
         }
     }

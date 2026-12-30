@@ -25,3 +25,6 @@ publish/
 pinterest-token.txt
 .arronax-owned
 
+
+# Локальные референсы с неизвестной лицензией
+/reference/

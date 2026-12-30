@@ -25,7 +25,7 @@ export struct SphereSettings {
 export struct WorkItem { title: string, details: string, link: string, colors: [Swatch], studio: SphereSettings }
 
 export struct SkullPhoto {
-    title: string, author: string, link: string, photo: image,
+    title: string, author: string, link: string, image_url: string, photo: image,
 }
 
 export struct RefCard {
@@ -227,7 +227,7 @@ component RefCardView inherits Rectangle {
 
 component SkullPhotoCard inherits Rectangle {
     in property <SkullPhoto> item;
-    callback open(string);
+    callback open(string, string, string);
     horizontal-stretch: 1;
     background: Theme.surface; border-radius: 10px; clip: true;
     VerticalLayout {
@@ -246,7 +246,7 @@ component SkullPhotoCard inherits Rectangle {
     }
     hit := Hit {
         label: "Открыть " + root.item.title;
-        clicked => { root.open(root.item.link); }
+        clicked => { root.open(root.item.link, root.item.image_url, root.item.title); }
     }
 }
 
@@ -512,7 +512,6 @@ export component AppWindow inherits Window {
     changed view-pitch => { request-frame(); }
     pure callback sphere-hex(string) -> string;
     pure callback sphere-color(string) -> color;
-    callback pick-sphere-color(string) -> string;
     in property <bool> sphere-has-picker;
     private property <string> sphere-base: "#D98E71";
     private property <string> sphere-reflection: "#A4BFFF";
@@ -541,6 +540,59 @@ export component AppWindow inherits Window {
     private property <[StudioLight]> lights: default-lights();
     private property <StudioLight> lamp: lights[active-light];
     pure callback sphere-rgb(color) -> string;
+    private property <bool> color-picker-open;
+    private property <string> color-picker-target;
+    private property <string> color-picker-hex: "#FFFFFF";
+    private property <float> color-picker-r: 255;
+    private property <float> color-picker-g: 255;
+    private property <float> color-picker-b: 255;
+
+    function picker-sync-from-hex(hex: string) {
+        let normalized = root.sphere-hex(hex);
+        if normalized == "" {
+            root.color-picker-hex = root.sphere-rgb(rgb(round(root.color-picker-r), round(root.color-picker-g), round(root.color-picker-b)));
+            return;
+        }
+        let c = root.sphere-color(normalized);
+        root.color-picker-hex = normalized;
+        root.color-picker-r = round(c.red);
+        root.color-picker-g = round(c.green);
+        root.color-picker-b = round(c.blue);
+    }
+    function picker-sync-from-rgb() {
+        root.color-picker-hex = root.sphere-rgb(rgb(round(root.color-picker-r), round(root.color-picker-g), round(root.color-picker-b)));
+    }
+    function open-color-picker(target: string, hex: string) {
+        root.color-picker-target = target;
+        let normalized = root.sphere-hex(hex);
+        root.color-picker-hex = normalized == "" ? "#FFFFFF" : normalized;
+        root.picker-sync-from-hex(root.color-picker-hex);
+        root.color-picker-open = true;
+    }
+    function picker-take(hex: string) {
+        let normalized = root.sphere-hex(hex);
+        if normalized == "" { return; }
+        root.color-picker-hex = normalized;
+        root.picker-sync-from-hex(normalized);
+    }
+    function confirm-color-picker() {
+        let normalized = root.sphere-hex(root.color-picker-hex);
+        if normalized == "" { root.picker-sync-from-hex(""); return; }
+        if root.color-picker-target == "base" {
+            root.sphere-base = normalized;
+        } else if root.color-picker-target == "reflection" {
+            root.sphere-reflection = normalized;
+        } else if root.color-picker-target == "light0" {
+            root.lights[0].hex = normalized;
+        } else if root.color-picker-target == "light1" {
+            root.lights[1].hex = normalized;
+        } else if root.color-picker-target == "light2" {
+            root.lights[2].hex = normalized;
+        }
+        root.color-picker-open = false;
+        root.status = "Цвет выбран: " + normalized;
+        InputState.hint = "";
+    }
 
     pure function default-lights() -> [StudioLight] {
         return [
@@ -618,7 +670,10 @@ export component AppWindow inherits Window {
     in property <float> anatomy-ry;
     in property <float> anatomy-rz;
     in property <string> anatomy-info;
+    in property <float> anatomy-yaw;
+    in property <float> anatomy-pitch;
     callback anatomy-orbit(float, float);
+    callback anatomy-set-camera(float, float);
     callback anatomy-zoom(float);
     callback anatomy-reset-view();
     callback anatomy-select-model(int);
@@ -643,6 +698,14 @@ export component AppWindow inherits Window {
     in property <bool> skull-searching;
     in property <[SkullPhoto]> skull-photos;
     in property <int> skull-row-count;
+    in property <bool> skull-viewer-open;
+    in property <image> skull-viewer-image;
+    in property <string> skull-viewer-title;
+    in property <string> skull-viewer-link;
+    in property <bool> skull-viewer-loading;
+    in property <string> skull-viewer-message;
+    callback skull-open-photo(string, string, string);
+    callback skull-close-viewer();
     callback skull-orbit(float, float);
     callback skull-zoom(float);
     callback skull-reset();
@@ -1797,6 +1860,36 @@ export component AppWindow inherits Window {
                                 clicked => { root.anatomy-select-model(i); }
                             }
                             Rule {}
+                            Heading { text: "Камера"; }
+                            HorizontalLayout {
+                                height: 26px; spacing: 8px;
+                                Hint { width: 104px; text: "Поворот"; }
+                                Slider {
+                                    accessible-label: "Поворот камеры вокруг модели";
+                                    minimum: -180; maximum: 180; step: 1; value: root.anatomy-yaw > 180 ? root.anatomy-yaw - 360 : root.anatomy-yaw;
+                                    changed(v) => {
+                                        if round(v) != round(root.anatomy-yaw > 180 ? root.anatomy-yaw - 360 : root.anatomy-yaw) {
+                                            root.anatomy-set-camera(round(v), root.anatomy-pitch);
+                                        }
+                                    }
+                                }
+                                Label { width: 42px; horizontal-alignment: right; text: round(root.anatomy-yaw > 180 ? root.anatomy-yaw - 360 : root.anatomy-yaw) + "°"; }
+                            }
+                            HorizontalLayout {
+                                height: 26px; spacing: 8px;
+                                Hint { width: 104px; text: "Наклон"; }
+                                Slider {
+                                    accessible-label: "Наклон камеры";
+                                    minimum: -85; maximum: 85; step: 1; value: root.anatomy-pitch;
+                                    changed(v) => {
+                                        if round(v) != round(root.anatomy-pitch) {
+                                            root.anatomy-set-camera(root.anatomy-yaw, round(v));
+                                        }
+                                    }
+                                }
+                                Label { width: 42px; horizontal-alignment: right; text: round(root.anatomy-pitch) + "°"; }
+                            }
+                            Rule {}
                             Heading { text: "Поза"; }
                             HorizontalLayout {
                                 height: 32px; spacing: 6px;
@@ -1981,7 +2074,38 @@ export component AppWindow inherits Window {
                             if root.skull-message != "" : Hint { text: root.skull-message; wrap: word-wrap; color: Theme.accent; }
                         }
                     }
-                    ScrollView {
+                    if root.skull-viewer-open : Rectangle {
+                        horizontal-stretch: 1; border-radius: 12px; background: Theme.surface; clip: true;
+                        VerticalLayout {
+                            padding: 12px; spacing: 8px;
+                            HorizontalLayout {
+                                height: 32px; spacing: 8px;
+                                Label { text: root.skull-viewer-title; font-weight: 600; font-size: 15px; horizontal-stretch: 1; }
+                                Action { label: "Закрыть"; size: 32px; clicked => { root.skull-close-viewer(); } }
+                            }
+                            Rectangle {
+                                vertical-stretch: 1; background: #181a1f; border-radius: 8px; clip: true;
+                                Image { width: 100%; height: 100%; source: root.skull-viewer-image; image-fit: contain; }
+                                if root.skull-viewer-loading : Hint {
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                    text: "Загружаем фото в полном размере…"; color: Theme.accent;
+                                }
+                                if !root.skull-viewer-loading && root.skull-viewer-message != "" : Hint {
+                                    horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+                                    text: root.skull-viewer-message; color: Theme.accent;
+                                }
+                            }
+                            HorizontalLayout {
+                                height: 32px; spacing: 8px;
+                                Hint { text: "Полное фото без обрезки · Escape или «Закрыть»"; horizontal-stretch: 1; vertical-alignment: center; }
+                                if root.skull-viewer-link != "" : Action {
+                                    label: "Открыть на Flickr"; size: 32px;
+                                    clicked => { root.open-work-link(root.skull-viewer-link); }
+                                }
+                            }
+                        }
+                    }
+                    if !root.skull-viewer-open : ScrollView {
                         horizontal-stretch: 1; content-width: self.visible-width;
                         VerticalLayout {
                             spacing: 8px; padding-right: 4px;
@@ -1991,10 +2115,10 @@ export component AppWindow inherits Window {
                             }
                             for row in root.skull-row-count : HorizontalLayout {
                                 height: 166px; spacing: 8px;
-                                if row * 4 < root.skull-photos.length : SkullPhotoCard { item: root.skull-photos[row * 4]; open(link) => { root.open-work-link(link); } }
-                                if row * 4 + 1 < root.skull-photos.length : SkullPhotoCard { item: root.skull-photos[row * 4 + 1]; open(link) => { root.open-work-link(link); } }
-                                if row * 4 + 2 < root.skull-photos.length : SkullPhotoCard { item: root.skull-photos[row * 4 + 2]; open(link) => { root.open-work-link(link); } }
-                                if row * 4 + 3 < root.skull-photos.length : SkullPhotoCard { item: root.skull-photos[row * 4 + 3]; open(link) => { root.open-work-link(link); } }
+                                if row * 4 < root.skull-photos.length : SkullPhotoCard { item: root.skull-photos[row * 4]; open(link, image, title) => { root.skull-open-photo(image, link, title); } }
+                                if row * 4 + 1 < root.skull-photos.length : SkullPhotoCard { item: root.skull-photos[row * 4 + 1]; open(link, image, title) => { root.skull-open-photo(image, link, title); } }
+                                if row * 4 + 2 < root.skull-photos.length : SkullPhotoCard { item: root.skull-photos[row * 4 + 2]; open(link, image, title) => { root.skull-open-photo(image, link, title); } }
+                                if row * 4 + 3 < root.skull-photos.length : SkullPhotoCard { item: root.skull-photos[row * 4 + 3]; open(link, image, title) => { root.skull-open-photo(image, link, title); } }
                             }
                         }
                     }
@@ -2132,7 +2256,7 @@ export component AppWindow inherits Window {
                                 picker: root.sphere-has-picker; revision: root.sphere-reset;
                                 normalize(text) => { return root.sphere-hex(text); }
                                 edited(hex) => { root.sphere-base = hex; }
-                                pick => { root.sphere-base = root.pick-sphere-color(root.sphere-base); }
+                                pick => { root.open-color-picker("base", root.sphere-base); }
                             }
                             HorizontalLayout {
                                 spacing: 4px; height: 32px;
@@ -2299,7 +2423,7 @@ export component AppWindow inherits Window {
                                     revision: root.sphere-reset;
                                     normalize(text) => { return root.sphere-hex(text); }
                                     edited(hex) => { light.hex = hex; }
-                                    pick => { light.hex = root.pick-sphere-color(self.hex); }
+                                    pick => { root.open-color-picker(index == 0 ? "light0" : index == 1 ? "light1" : "light2", light.hex); }
                                 }
                                 for channel[i] in ["R", "G", "B"] : Field {
                                     label: channel; label-width: 12px; horizontal-stretch: 1;
@@ -2338,7 +2462,7 @@ export component AppWindow inherits Window {
                                 picker: root.sphere-has-picker; revision: root.sphere-reset;
                                 normalize(text) => { return root.sphere-hex(text); }
                                 edited(hex) => { root.sphere-reflection = hex; }
-                                pick => { root.sphere-reflection = root.pick-sphere-color(self.hex); }
+                                pick => { root.open-color-picker("reflection", root.sphere-reflection); }
                             }
                             if !root.sphere-neutral : Action {
                                 label: "В палитру"; width: 130px; size: 36px; icon: "M5 12 H19 M12 5 V19";
@@ -2373,6 +2497,126 @@ export component AppWindow inherits Window {
             if root.page != 1 : Hint { text: root.palette.length == 0 ? "Палитра пуста" : root.palette.length + "/8"; }
             if root.can-undo : Action { label: "Вернуть палитру"; size: 32px; width: self.preferred-width; clicked => {root.undo-palette();} }
             Hint { text: "v\{root.app-version}"; }
+        }
+    }
+    if root.color-picker-open : Rectangle {
+        x: 0px; y: 0px; width: 100%; height: 100%;
+        background: #0b0c10d8;
+        Hit { label: "Закрыть выбор цвета"; clicked => { root.color-picker-open = false; } }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 470px; height: 486px;
+            border-radius: 14px; background: Theme.surface;
+            border-width: 1px; border-color: Theme.line;
+            VerticalLayout {
+                padding: 18px; spacing: 10px;
+                HorizontalLayout {
+                    height: 28px;
+                    Heading { text: "Выбор цвета"; horizontal-stretch: 1; }
+                    Hint { text: "Без системных окон"; vertical-alignment: center; }
+                }
+                HorizontalLayout {
+                    height: 68px; spacing: 12px;
+                    Rectangle {
+                        width: 68px; height: 68px; border-radius: 10px;
+                        background: root.sphere-color(root.color-picker-hex);
+                        border-width: 1px; border-color: rgba(255, 255, 255, 0.28);
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px;
+                        Hint { text: "HEX"; font-size: 12px; }
+                        Rectangle {
+                            height: 38px; background: Theme.canvas; border-radius: 8px;
+                            border-width: 1px; border-color: hex-input.has-focus ? Theme.accent : Theme.line;
+                            hex-input := TextInput {
+                                x: 10px; width: parent.width - 20px;
+                                single-line: true; vertical-alignment: center;
+                                text <=> root.color-picker-hex;
+                                accessible-label: "HEX-код цвета";
+                                accepted => { root.picker-sync-from-hex(root.color-picker-hex); }
+                                changed has-focus => {
+                                    if !self.has-focus { root.picker-sync-from-hex(root.color-picker-hex); }
+                                }
+                            }
+                        }
+                        Hint { text: "Например #75A8FF · Enter — применить"; font-size: 12px; }
+                    }
+                }
+                HorizontalLayout {
+                    height: 28px; spacing: 8px;
+                    Hint { width: 22px; text: "R"; }
+                    Slider {
+                        accessible-label: "Красный канал";
+                        minimum: 0; maximum: 255; step: 1; value: root.color-picker-r;
+                        changed(v) => {
+                            if round(v) != round(root.color-picker-r) {
+                                root.color-picker-r = round(v);
+                                root.picker-sync-from-rgb();
+                            }
+                        }
+                    }
+                    Label { width: 38px; horizontal-alignment: right; text: round(root.color-picker-r) + ""; }
+                }
+                HorizontalLayout {
+                    height: 28px; spacing: 8px;
+                    Hint { width: 22px; text: "G"; }
+                    Slider {
+                        accessible-label: "Зелёный канал";
+                        minimum: 0; maximum: 255; step: 1; value: root.color-picker-g;
+                        changed(v) => {
+                            if round(v) != round(root.color-picker-g) {
+                                root.color-picker-g = round(v);
+                                root.picker-sync-from-rgb();
+                            }
+                        }
+                    }
+                    Label { width: 38px; horizontal-alignment: right; text: round(root.color-picker-g) + ""; }
+                }
+                HorizontalLayout {
+                    height: 28px; spacing: 8px;
+                    Hint { width: 22px; text: "B"; }
+                    Slider {
+                        accessible-label: "Синий канал";
+                        minimum: 0; maximum: 255; step: 1; value: root.color-picker-b;
+                        changed(v) => {
+                            if round(v) != round(root.color-picker-b) {
+                                root.color-picker-b = round(v);
+                                root.picker-sync-from-rgb();
+                            }
+                        }
+                    }
+                    Label { width: 38px; horizontal-alignment: right; text: round(root.color-picker-b) + ""; }
+                }
+                Rule {}
+                Hint { text: "Основные цвета"; font-size: 12px; }
+                HorizontalLayout {
+                    height: 30px; spacing: 5px;
+                    for c in [#17181a, #808080, #f2f2f2, #d64545, #e67e22, #f1c40f, #2e9e5b, #3b82c4, #7b5bd6, #d45a97] : Rectangle {
+                        horizontal-stretch: 1; height: 28px; border-radius: 6px;
+                        background: c; border-width: 1px; border-color: rgba(255, 255, 255, 0.2);
+                        Hit { label: "Выбрать цвет " + root.sphere-rgb(c); clicked => { root.picker-take(root.sphere-rgb(c)); } }
+                    }
+                }
+                if root.palette.length > 0 : VerticalLayout {
+                    spacing: 4px;
+                    Hint { text: "Из рабочей палитры"; font-size: 12px; }
+                    HorizontalLayout {
+                        height: 30px; spacing: 5px;
+                        for s in root.palette : Rectangle {
+                            horizontal-stretch: 1; height: 28px; border-radius: 6px;
+                            background: s.color; border-width: 1px; border-color: rgba(255, 255, 255, 0.2);
+                            Hit { label: "Выбрать цвет из палитры " + s.hex; clicked => { root.picker-take(s.hex); } }
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    height: 36px; spacing: 8px;
+                    Action { label: "Отмена"; size: 36px; horizontal-stretch: 1; clicked => { root.color-picker-open = false; } }
+                    Action { label: "Применить цвет"; size: 36px; primary: true; horizontal-stretch: 1; clicked => { root.confirm-color-picker(); } }
+                }
+            }
         }
     }
     if root.dragging : Rectangle {

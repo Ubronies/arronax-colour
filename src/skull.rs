@@ -343,7 +343,7 @@ pub fn render_skull(
         rot_x(rotation[0]),
         mul3(rot_y(rotation[1]), rot_z(rotation[2])),
     );
-    let dist = 2.9 / zoom.clamp(0.5, 3.0);
+    let dist = 2.9 / zoom.clamp(0.5, 1.5);
     let f = 1.0 / (45f32.to_radians() * 0.5).tan();
     let mut color = vec![[24.0f32, 26.0, 31.0]; (size * size) as usize];
     let mut depth = vec![f32::INFINITY; (size * size) as usize];

@@ -76,60 +76,8 @@ fn rgba_to_slint(img: &image::RgbaImage) -> Image {
 }
 
 fn setup_sphere(ui: &AppWindow) {
-    #[cfg(windows)]
-    {
-        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use std::cell::RefCell;
-        use windows::Win32::Foundation::{COLORREF, HWND};
-        use windows::Win32::UI::Controls::Dialogs::{
-            ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
-        };
-
-        let weak = ui.as_weak();
-        let custom = RefCell::new([COLORREF(0xFFFFFF); 16]);
-        ui.set_sphere_has_picker(true);
-        ui.on_pick_sphere_color(move |hex| {
-            let Some(ui) = weak.upgrade() else {
-                return hex;
-            };
-            let Some(Rgb { r, g, b }) = Rgb::from_hex(&hex) else {
-                return hex;
-            };
-            // Берём HWND и выходим из with_winit_window до показа модального диалога:
-            // внутри замыкания winit держит блокировку окна, и ChooseColorW зависает
-            // на скрытом окне «Цвет», так и не показав его.
-            let hwnd = ui.window().with_winit_window(|window| {
-                let Ok(handle) = window.window_handle() else {
-                    return None;
-                };
-                match handle.as_raw() {
-                    RawWindowHandle::Win32(owner) => Some(owner.hwnd.get()),
-                    _ => None,
-                }
-            });
-            let Some(hwnd) = hwnd.flatten() else {
-                return hex;
-            };
-            let Ok(mut colors) = custom.try_borrow_mut() else {
-                return hex;
-            };
-            let mut dialog = CHOOSECOLORW {
-                lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-                hwndOwner: HWND(hwnd as _),
-                rgbResult: COLORREF(u32::from_le_bytes([r, g, b, 0])),
-                lpCustColors: colors.as_mut_ptr(),
-                Flags: CC_FULLOPEN | CC_RGBINIT,
-                ..Default::default()
-            };
-            // Windows uses the caller-owned color buffer while this modal dialog is open.
-            if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
-                let [r, g, b, _] = dialog.rgbResult.0.to_le_bytes();
-                Rgb::new(r, g, b).to_hex().into()
-            } else {
-                hex
-            }
-        });
-    }
+    // Выбор цвета сферы, ламп и отражений — встроенный Slint-пикер, без системных модальных окон.
+    ui.set_sphere_has_picker(true);
     ui.on_sphere_hex(|text| {
         Rgb::from_hex(&text)
             .map(|color| color.to_hex().into())
@@ -234,6 +182,8 @@ struct AnatomyUiState {
     bones: Vec<String>,
     bone: usize,
     rotation: [f32; 3],
+    yaw: f32,
+    pitch: f32,
     animations: Vec<String>,
     animation: i32,
     layer: i32,
@@ -285,6 +235,8 @@ fn anatomy_ui_state(rt: &AnatomyRuntime) -> AnatomyUiState {
             .get(rt.bone)
             .copied()
             .unwrap_or([0.0; 3]),
+        yaw: rt.camera.yaw,
+        pitch: rt.camera.pitch,
         animations: rig
             .map(|r| {
                 r.animations
@@ -326,6 +278,8 @@ fn anatomy_apply(ui: &AppWindow, state: AnatomyUiState) {
     ui.set_anatomy_rx(state.rotation[0]);
     ui.set_anatomy_ry(state.rotation[1]);
     ui.set_anatomy_rz(state.rotation[2]);
+    ui.set_anatomy_yaw(state.yaw);
+    ui.set_anatomy_pitch(state.pitch);
     ui.set_anatomy_animations(model(state.animations.into_iter().map(Into::into)));
     ui.set_anatomy_animation(state.animation);
     ui.set_anatomy_layer(state.layer);
@@ -467,8 +421,20 @@ fn setup_anatomy(ui: &AppWindow) {
             ui.on_anatomy_orbit(move |dx, dy| {
                 {
                     let mut rt = rt.lock().unwrap();
-                    rt.camera.yaw = (rt.camera.yaw - dx * 0.5).rem_euclid(360.0);
-                    rt.camera.pitch = (rt.camera.pitch + dy * 0.4).clamp(-85.0, 85.0);
+                    rt.camera.yaw = (rt.camera.yaw - dx * 0.22).rem_euclid(360.0);
+                    rt.camera.pitch = (rt.camera.pitch + dy * 0.18).clamp(-85.0, 85.0);
+                }
+                refresh(0.0);
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            ui.on_anatomy_set_camera(move |yaw, pitch| {
+                {
+                    let mut rt = rt.lock().unwrap();
+                    rt.camera.yaw = yaw.round().rem_euclid(360.0);
+                    rt.camera.pitch = pitch.round().clamp(-85.0, 85.0);
                 }
                 refresh(0.0);
             });
@@ -917,8 +883,8 @@ fn setup_skull(ui: &AppWindow) {
         ui.on_skull_orbit(move |dx, dy| {
             {
                 let mut st = state.lock().unwrap();
-                st.rotation[0] = (st.rotation[0] + dy * 0.6 + 180.0).rem_euclid(360.0) - 180.0;
-                st.rotation[1] = (st.rotation[1] + dx * 0.6 + 180.0).rem_euclid(360.0) - 180.0;
+                st.rotation[0] = (st.rotation[0] + dy * 0.3 + 180.0).rem_euclid(360.0) - 180.0;
+                st.rotation[1] = (st.rotation[1] + dx * 0.3 + 180.0).rem_euclid(360.0) - 180.0;
             }
             if let Some(ui) = w.upgrade() {
                 skull_state_labels(&ui, &state.lock().unwrap());
@@ -932,7 +898,7 @@ fn setup_skull(ui: &AppWindow) {
         ui.on_skull_zoom(move |delta| {
             {
                 let mut st = state.lock().unwrap();
-                st.zoom = (st.zoom + delta).clamp(0.5, 2.5);
+                st.zoom = (st.zoom + delta).clamp(0.5, 1.5);
             }
             render();
         });
@@ -1094,7 +1060,7 @@ fn setup_skull(ui: &AppWindow) {
             let weak = w.clone();
             let state_bg = state.clone();
             std::thread::spawn(move || {
-                type Item = (String, String, String, image::RgbaImage);
+                type Item = (String, String, String, String, image::RgbaImage);
                 let items: Vec<Item> = std::thread::scope(|scope| {
                     let handles: Vec<_> = matches
                         .into_iter()
@@ -1122,18 +1088,21 @@ fn setup_skull(ui: &AppWindow) {
                                 } else {
                                     cropped
                                 };
-                                let id = skull::flickr_id(&record.url)
-                                    .unwrap_or_else(|| "?".to_string());
-                                let title = format!("Фото Flickr #{id}");
-                                let link = format!(
-                                    "https://www.flickr.com/photo.gne?id={}",
-                                    if id == "?" { "" } else { &id }
-                                );
+                                let title = match skull::flickr_id(&record.url) {
+                                    Some(id) => format!("Фото Flickr #{id}"),
+                                    None => "Фотография из открытого каталога".to_string(),
+                                };
+                                let link = match skull::flickr_id(&record.url) {
+                                    Some(id) => {
+                                        format!("https://www.flickr.com/photo.gne?id={id}")
+                                    }
+                                    None => record.src.clone().unwrap_or_default(),
+                                };
                                 let author = record
                                     .au
                                     .clone()
                                     .unwrap_or_else(|| "Flickr · права у автора".to_string());
-                                Some((title, author, link, thumb))
+                                Some((title, author, link, record.url.clone(), thumb))
                             })
                         })
                         .collect();
@@ -1167,10 +1136,11 @@ fn setup_skull(ui: &AppWindow) {
                     };
                     let photos: Vec<SkullPhoto> = items
                         .into_iter()
-                        .map(|(title, author, link, img)| SkullPhoto {
+                        .map(|(title, author, link, image_url, img)| SkullPhoto {
                             title: title.into(),
                             author: author.into(),
                             link: link.into(),
+                            image_url: image_url.into(),
                             photo: rgba_to_slint(&img),
                         })
                         .collect();
@@ -1186,6 +1156,63 @@ fn setup_skull(ui: &AppWindow) {
                     set_status(&ui, msg);
                 });
             });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_skull_open_photo(move |image_url, link, title| {
+            let Some(ui) = w.upgrade() else { return };
+            let url = image_url.to_string();
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                ui.set_skull_message("У этой фотографии нет ссылки на полный размер.".into());
+                return;
+            }
+            ui.set_skull_viewer_title(title);
+            ui.set_skull_viewer_link(link);
+            ui.set_skull_viewer_message("".into());
+            ui.set_skull_viewer_loading(true);
+            ui.set_skull_viewer_image(Image::default());
+            ui.set_skull_viewer_open(true);
+            let weak = w.clone();
+            std::thread::spawn(move || {
+                let res: anyhow::Result<image::RgbaImage> = (|| {
+                    let bytes = search::download_bytes(&url, 24 * 1024 * 1024, 15)?;
+                    let img = image::load_from_memory(&bytes)
+                        .context("Не удалось декодировать фотографию")?;
+                    let rgba = img.into_rgba8();
+                    if rgba.width() > 1600 || rgba.height() > 1600 {
+                        Ok(image::DynamicImage::ImageRgba8(rgba)
+                            .thumbnail(1600, 1600)
+                            .into_rgba8())
+                    } else {
+                        Ok(rgba)
+                    }
+                })();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    if !ui.get_skull_viewer_open() {
+                        return;
+                    }
+                    ui.set_skull_viewer_loading(false);
+                    match res {
+                        Ok(img) => ui.set_skull_viewer_image(rgba_to_slint(&img)),
+                        Err(e) => ui.set_skull_viewer_message(
+                            format!("Не удалось загрузить фото в полном размере: {e:#}").into(),
+                        ),
+                    }
+                });
+            });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_skull_close_viewer(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_skull_viewer_open(false);
+                ui.set_skull_viewer_image(Image::default());
+                ui.set_skull_viewer_loading(false);
+                ui.set_skull_viewer_message("".into());
+            }
         });
     }
 }
@@ -1554,6 +1581,13 @@ fn pixel_bounds(area: &Region, (w, h): (u32, u32)) -> (u32, u32, u32, u32) {
     (x, y, width, height)
 }
 
+/// Мгновенно берёт цвет пикселя под точкой пипетки; прозрачный пиксель — None.
+fn pick_pixel_hex(img: &image::DynamicImage, area: &Region) -> Option<String> {
+    let (x, y, _, _) = pixel_bounds(area, img.dimensions());
+    let [r, g, b, a] = img.get_pixel(x, y).0;
+    (a >= 128).then(|| Rgb::new(r, g, b).to_hex())
+}
+
 fn setup_photo_tools(ui: &AppWindow, img: image::DynamicImage) {
     let weak = ui.as_weak();
     let img = Arc::new(img);
@@ -1564,14 +1598,15 @@ fn setup_photo_tools(ui: &AppWindow, img: image::DynamicImage) {
         }
         let (x, y, w, h) = pixel_bounds(&area, img.dimensions());
         if pick {
-            let [r, g, b, a] = img.get_pixel(x, y).0;
-            if a < 128 {
-                ui.set_sample_hex("".into());
-                set_status(&ui, "Прозрачный пиксель. Выберите другой.");
-            } else {
-                let hex = Rgb::new(r, g, b).to_hex();
-                set_status(&ui, format!("Пипетка · {hex}"));
-                ui.set_sample_hex(hex.into());
+            match pick_pixel_hex(&img, &area) {
+                Some(hex) => {
+                    set_status(&ui, format!("Пипетка · {hex}"));
+                    ui.set_sample_hex(hex.into());
+                }
+                None => {
+                    ui.set_sample_hex("".into());
+                    set_status(&ui, "Прозрачный пиксель. Выберите другой.");
+                }
             }
             return;
         }
@@ -3371,10 +3406,12 @@ fn main() -> anyhow::Result<()> {
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     if event.state == ElementState::Pressed && !event.repeat {
-                        if event.physical_key == PhysicalKey::Code(KeyCode::Escape)
-                            && (ui.get_search_loading() || ui.get_search_loading_more())
-                        {
-                            ui.invoke_cancel_search();
+                        if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                            if ui.get_skull_viewer_open() {
+                                ui.invoke_skull_close_viewer();
+                            } else if ui.get_search_loading() || ui.get_search_loading_more() {
+                                ui.invoke_cancel_search();
+                            }
                         }
                         // В9: при фокусе в текстовом поле не перехватываем Ctrl+V —
                         // вставка текста/ссылки должна обрабатываться самим полем.
@@ -4579,6 +4616,28 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipette_picks_opaque_pixel_and_skips_transparent() {
+        let mut img = image::RgbaImage::from_pixel(4, 2, image::Rgba([30, 120, 200, 255]));
+        img.put_pixel(3, 1, image::Rgba([10, 20, 30, 0]));
+        let dyn_img = image::DynamicImage::ImageRgba8(img);
+        let point = |x1: f32, y1: f32| Region {
+            x1,
+            y1,
+            x2: x1,
+            y2: y1,
+        };
+        assert_eq!(
+            pick_pixel_hex(&dyn_img, &point(0.1, 0.1)),
+            Some("#1E78C8".to_string())
+        );
+        assert_eq!(pick_pixel_hex(&dyn_img, &point(0.99, 0.99)), None);
+        assert_eq!(
+            pick_pixel_hex(&dyn_img, &point(-1.0, 0.1)),
+            Some("#1E78C8".to_string())
+        );
+    }
 
     #[test]
     fn editor_keeps_locked_colors_and_precise_wheel_coordinates() {

@@ -46,6 +46,9 @@ pub struct Bone {
     pub length: f32,
     #[serde(default = "default_radius")]
     pub radius: f32,
+    /// Размах поперечного и высота остистого отростка в радиусах тела позвонка.
+    #[serde(default)]
+    processes: Option<[f32; 2]>,
     #[serde(default)]
     shape: Shape,
     /// Две управляющие точки кривой Безье в локальных осях.
@@ -66,6 +69,9 @@ pub struct Muscle {
     pub bone: String,
     #[serde(default)]
     pub name: String,
+    /// Для протяжённых мышц каждое сечение следует за своей костью.
+    #[serde(default)]
+    sections: Vec<(String, [f32; 3], f32, f32)>,
     #[serde(default)]
     pub offset: [f32; 3],
     #[serde(default = "default_radii")]
@@ -94,6 +100,8 @@ pub struct Animation {
     #[serde(default)]
     pub tracks: Vec<Track>,
     #[serde(default)]
+    translation: Vec<[f32; 4]>,
+    #[serde(default)]
     smooth: bool,
 }
 
@@ -113,12 +121,14 @@ pub struct Track {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pose {
     pub rotations: Vec<[f32; 3]>,
+    translation: Vec3,
 }
 
 impl Pose {
     pub fn for_rig(rig: &Rig) -> Self {
         Self {
             rotations: vec![[0.0; 3]; rig.bones.len()],
+            translation: Vec3::default(),
         }
     }
 }
@@ -184,11 +194,15 @@ impl Rig {
         } else {
             time.clamp(0.0, duration)
         };
+        let smooth = anim.smooth && anim.r#loop;
+        if let Some(offset) = sample_frames(&anim.translation, t, smooth) {
+            pose.translation = offset.into();
+        }
         for track in &anim.tracks {
             let Some(bone) = self.bone_index(&track.bone) else {
                 continue;
             };
-            let Some(rot) = sample_frames(&track.frames, t, anim.smooth && anim.r#loop) else {
+            let Some(rot) = sample_frames(&track.frames, t, smooth) else {
                 continue;
             };
             pose.rotations[bone] = rot;
@@ -324,7 +338,7 @@ fn world_transforms(rig: &Rig, pose: &Pose) -> Vec<Xf> {
     ];
     let identity = Xf {
         r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        p: Vec3(0.0, 0.0, 0.0),
+        p: pose.translation,
     };
     for (i, bone) in rig.bones.iter().enumerate() {
         let parent = bone
@@ -382,24 +396,21 @@ struct View {
     offset: Vec3,
 }
 
+fn camera_basis(camera: Camera) -> (Vec3, Vec3, Vec3) {
+    let (sy, cy) = camera.yaw.to_radians().sin_cos();
+    let (sp, cp) = camera.pitch.to_radians().sin_cos();
+    let forward = Vec3(-sy * cp, -sp, -cy * cp);
+    let right = Vec3(cy, 0., -sy);
+    let up = right.cross(forward);
+    (right, up, forward)
+}
+
 impl View {
-    fn new(rig: &Rig, camera: Camera, size: u32) -> Self {
-        // Фиксированный масштаб по исходной позе, чтобы камера не «дышала» вместе с моделью.
-        let (sy, cy) = camera.yaw.to_radians().sin_cos();
-        let (sp, cp) = camera.pitch.to_radians().sin_cos();
-        let forward = Vec3(-sy * cp, -sp, -cy * cp);
-        let right = Vec3(cy, 0., -sy);
-        let up = right.cross(forward);
-        let mut min = [f32::INFINITY; 2];
-        let mut max = [f32::NEG_INFINITY; 2];
-        let world = world_transforms(rig, &Pose::default());
-        for (xf, b) in world.into_iter().zip(&rig.bones) {
-            for p in [xf.p, xf_point(xf, Vec3(0., b.length, 0.))] {
-                for (i, v) in [p.dot(right), -p.dot(up)].into_iter().enumerate() {
-                    min[i] = min[i].min(v - b.radius);
-                    max[i] = max[i].max(v + b.radius);
-                }
-            }
+    fn from_bounds(mut min: [f32; 2], mut max: [f32; 2], camera: Camera, size: u32) -> Self {
+        let (right, up, forward) = camera_basis(camera);
+        if !min[0].is_finite() {
+            min = [-1.0; 2];
+            max = [1.0; 2];
         }
         let span = (max[0] - min[0]).max(max[1] - min[1]).max(0.1);
         let half = size as f32 * 0.5;
@@ -416,6 +427,45 @@ impl View {
             scale,
             offset,
         }
+    }
+
+    /// Строит кадр по реальным треугольникам (включая череп, рёбра, мышцы и поверхности),
+    /// чтобы детали не обрезались при повороте камеры.
+    fn fit<'a>(points: impl Iterator<Item = &'a Vec3>, camera: Camera, size: u32) -> Self {
+        let (right, up, _) = camera_basis(camera);
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for p in points {
+            for (i, v) in [p.dot(right), -p.dot(up)].into_iter().enumerate() {
+                min[i] = min[i].min(v);
+                max[i] = max[i].max(v);
+            }
+        }
+        Self::from_bounds(min, max, camera, size)
+    }
+
+    #[cfg(test)]
+    fn new(rig: &Rig, camera: Camera, size: u32) -> Self {
+        let (right, up, _) = camera_basis(camera);
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        let mut add = |pose: &Pose| {
+            let world = world_transforms(rig, pose);
+            let (tris, _) = build_mesh(rig, &world, Layer::Both, None);
+            for p in tris.iter().flat_map(|t| t.p.iter()) {
+                for (i, v) in [p.dot(right), -p.dot(up)].into_iter().enumerate() {
+                    min[i] = min[i].min(v);
+                    max[i] = max[i].max(v);
+                }
+            }
+        };
+        add(&Pose::default());
+        for (index, clip) in rig.animations.iter().enumerate() {
+            for step in 0..16 {
+                add(&rig.sample_animation(index, clip.duration * step as f32 / 16.0));
+            }
+        }
+        Self::from_bounds(min, max, camera, size)
     }
     fn project(&self, p: Vec3) -> Vec3 {
         Vec3(
@@ -464,7 +514,16 @@ pub fn render(
     size: u32,
 ) -> Frame {
     let size = size.clamp(128, 1024);
-    let view = View::new(rig, camera, size);
+    let world = world_transforms(rig, pose);
+    // Рамка одна для всех слоёв: по полному набору поверхностей, иначе переключение
+    // «Скелет / Мышцы / Вместе» сдвигало бы модель и ломало выбор кости по кадру.
+    let (all_tris, all_split) = build_mesh(rig, &world, Layer::Both, None);
+    let view = View::fit(all_tris.iter().flat_map(|t| t.p.iter()), camera, size);
+    let (tris, split) = if layer == Layer::Both {
+        (all_tris, all_split)
+    } else {
+        build_mesh(rig, &world, layer, selected)
+    };
     let count = (size * size) as usize;
     let mut image = image::RgbaImage::from_pixel(size, size, image::Rgba([24, 26, 31, 255]));
     let mut depth = vec![f32::INFINITY; count];
@@ -475,7 +534,7 @@ pub fn render(
         .sub(view.right.mul(0.45))
         .sub(view.forward.mul(0.65))
         .norm();
-    let (tris, split) = build_mesh(rig, &world_transforms(rig, pose), layer, selected);
+    let half_vector = light.sub(view.forward).norm();
     let mut skeleton = None;
     for (index, tri) in tris.iter().enumerate() {
         if index == split && layer == Layer::Both {
@@ -495,7 +554,10 @@ pub fn render(
         let [s0, s1, s2] = tri.n.map(|n| {
             let dot = n.dot(view.forward);
             let n = if dot > 0. { n.mul(-1.) } else { n };
-            0.32 + 0.65 * n.dot(light).max(0.) + 0.15 * (1. - dot.abs()).powi(3)
+            let gloss = if tri.fibers.is_some() { 0.18 } else { 0.075 };
+            0.34 + 0.64 * (n.dot(light) + 0.12).max(0.)
+                + gloss * n.dot(half_vector).max(0.).powi(22)
+                + 0.16 * (1. - dot.abs()).powi(3)
         });
         for y in min_y.max(0)..=max_y.min(size as i32 - 1) {
             for x in min_x.max(0)..=max_x.min(size as i32 - 1) {
@@ -516,7 +578,7 @@ pub fn render(
                 let mut sh = (w0 * s0 + w1 * s1 + w2 * s2) * 255.;
                 if let Some([a, b, c]) = tri.fibers {
                     let u = (w0 * a + w1 * b + w2 * c) * std::f32::consts::TAU;
-                    sh *= 1. + 0.056 * (u * 3.).sin() + 0.028 * (u * 5.).cos();
+                    sh *= 1. + 0.033 * (u * 3.).sin() + 0.017 * (u * 5.).cos();
                 }
                 let mut color = tri.c.map(|v| v * sh);
                 // В смешанном слое только ближайшая мышца просвечивает один раз.
@@ -817,5 +879,39 @@ mod tests {
         assert!(picked.contains(&rig.bone_index("spine").unwrap()));
         assert!(picked.len() >= 2);
         assert_eq!(frame.pick(0.001, 0.001), None);
+    }
+}
+#[test]
+fn anatomy_snapshot() {
+    for rig in load_rigs(Path::new("assets/anatomy"))
+        .iter()
+        .filter(|r| r.id != "demo")
+    {
+        let mut canvas = image::RgbaImage::new(1240, 620);
+        for (j, layer) in [Layer::Skeleton, Layer::Muscles].into_iter().enumerate() {
+            let now = std::time::Instant::now();
+            let img = render(rig, &Pose::default(), rig.camera(), layer, None, 620).image;
+            println!("{} {:?} {:?}", rig.id, layer, now.elapsed());
+            image::imageops::replace(&mut canvas, &img, j as i64 * 620, 0);
+        }
+        canvas.save(format!("target/{}.png", rig.id)).unwrap();
+        if std::env::var("CLIPS").is_ok() {
+            let mut sheet = image::RgbaImage::new(1280, 320 * rig.animations.len() as u32);
+            for (i, clip) in rig.animations.iter().enumerate() {
+                for k in 0..4 {
+                    let img = render(
+                        rig,
+                        &rig.sample_animation(i, k as f32 * clip.duration / 4.),
+                        rig.camera(),
+                        Layer::Both,
+                        None,
+                        320,
+                    )
+                    .image;
+                    image::imageops::replace(&mut sheet, &img, k * 320, i as i64 * 320);
+                }
+            }
+            sheet.save(format!("target/{}clips.png", rig.id)).unwrap();
+        }
     }
 }
