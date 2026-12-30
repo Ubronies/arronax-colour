@@ -521,6 +521,125 @@ fn rig_bounds(rig: &Rig, pose: &Pose) -> (Vec3, f32) {
     (center, radius.max(0.25))
 }
 
+struct View {
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    f: f32,
+    half: f32,
+}
+
+impl View {
+    fn new(rig: &Rig, pose: &Pose, camera: Camera, size: u32) -> Self {
+        let (center, radius) = rig_bounds(rig, pose);
+        let distance = radius * 2.7 / camera.zoom.clamp(0.35, 3.0);
+        let yaw = camera.yaw.to_radians();
+        let pitch = camera.pitch.to_radians();
+        let eye = center.add(Vec3(
+            yaw.sin() * pitch.cos() * distance,
+            pitch.sin() * distance,
+            yaw.cos() * pitch.cos() * distance,
+        ));
+        let forward = center.sub(eye).norm();
+        let right = forward.cross(Vec3(0.0, 1.0, 0.0)).norm();
+        let up = right.cross(forward).norm();
+        let fov = 42f32.to_radians();
+        let f = 1.0 / (fov * 0.5).tan();
+        Self {
+            eye,
+            right,
+            up,
+            forward,
+            f,
+            half: size as f32 * 0.5,
+        }
+    }
+
+    fn project(&self, p: Vec3) -> Option<(f32, f32, f32)> {
+        let v = p.sub(self.eye);
+        let x = v.dot(self.right);
+        let y = v.dot(self.up);
+        let z = v.dot(self.forward);
+        if z <= 0.05 {
+            return None;
+        }
+        Some((
+            self.half + x * self.f / z * self.half,
+            self.half - y * self.f / z * self.half,
+            z,
+        ))
+    }
+}
+
+/// Выбор кости кликом: `(nx, ny)` — координаты внутри квадратного кадра (0..1).
+pub fn pick_bone(rig: &Rig, pose: &Pose, camera: Camera, nx: f32, ny: f32) -> Option<usize> {
+    if rig.bones.is_empty() {
+        return None;
+    }
+    let size = 620u32;
+    let view = View::new(rig, pose, camera, size);
+    let px = nx.clamp(0.0, 1.0) * size as f32;
+    let py = ny.clamp(0.0, 1.0) * size as f32;
+    let world = world_transforms(rig, pose);
+    let mut best: Option<(f32, usize)> = None;
+    // Мышцы перекрывают кость: клик по мышце выбирает её кость.
+    for muscle in &rig.muscles {
+        let Some(i) = rig.bone_index(&muscle.bone) else {
+            continue;
+        };
+        let xf = xf_mul(
+            world[i],
+            euler(muscle.rest),
+            Vec3(muscle.offset[0], muscle.offset[1], muscle.offset[2]),
+        );
+        let Some((cx, cy, z)) = view.project(xf.p) else {
+            continue;
+        };
+        let radius = muscle
+            .radii
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max)
+            .max(0.01);
+        let screen_r = (radius * view.f / z * 0.5 * size as f32).max(6.0);
+        let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+        if dist <= screen_r + 4.0 {
+            let score = dist - screen_r * 0.5 + z * 0.05;
+            if best.is_none_or(|(s, _)| score < s) {
+                best = Some((score, i));
+            }
+        }
+    }
+    for (i, bone) in rig.bones.iter().enumerate() {
+        let a = world[i].p;
+        let b = xf_point(world[i], Vec3(0.0, bone.length, 0.0));
+        let (Some((ax, ay, az)), Some((bx, by, bz))) = (view.project(a), view.project(b)) else {
+            continue;
+        };
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        let k = if len2 < 1e-4 {
+            0.0
+        } else {
+            (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+        };
+        let cx = ax + dx * k;
+        let cy = ay + dy * k;
+        let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+        let joint_r = (bone.radius.max(0.02) * view.f / (az + bz) * 0.5 * size as f32).max(8.0);
+        if dist <= joint_r + 6.0 {
+            let z = az + (bz - az) * k;
+            let score = dist + z * 0.05;
+            if best.is_none_or(|(s, _)| score < s) {
+                best = Some((score, i));
+            }
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 /// Программный рендер кадра. Размер квадратный, `size × size`.
 pub fn render(
     rig: &Rig,
@@ -531,21 +650,13 @@ pub fn render(
     size: u32,
 ) -> image::RgbaImage {
     let size = size.clamp(128, 1024);
-    let (center, radius) = rig_bounds(rig, pose);
-    let distance = radius * 2.7 / camera.zoom.clamp(0.35, 3.0);
-    let yaw = camera.yaw.to_radians();
-    let pitch = camera.pitch.to_radians();
-    let eye = center.add(Vec3(
-        yaw.sin() * pitch.cos() * distance,
-        pitch.sin() * distance,
-        yaw.cos() * pitch.cos() * distance,
-    ));
-    let forward = center.sub(eye).norm();
-    let right = forward.cross(Vec3(0.0, 1.0, 0.0)).norm();
-    let up = right.cross(forward).norm();
-    let fov = 42f32.to_radians();
-    let f = 1.0 / (fov * 0.5).tan();
-    let half = size as f32 * 0.5;
+    let view = View::new(rig, pose, camera, size);
+    let eye = view.eye;
+    let right = view.right;
+    let up = view.up;
+    let forward = view.forward;
+    let f = view.f;
+    let half = view.half;
 
     let mut color = vec![[24.0f32, 26.0, 31.0]; (size * size) as usize];
     let mut depth = vec![f32::INFINITY; (size * size) as usize];
@@ -567,6 +678,13 @@ pub fn render(
     let fill_dir = Vec3(-0.6, 0.2, -0.5).norm();
     let tris = build_mesh(rig, pose, layer, selected);
     for tri in &tris {
+        if tri.alpha >= 0.999 {
+            let centroid = tri.p[0].add(tri.p[1]).add(tri.p[2]).mul(1.0 / 3.0);
+            let normal = tri.n[0].add(tri.n[1]).add(tri.n[2]);
+            if normal.dot(eye.sub(centroid)) <= 0.0 {
+                continue;
+            }
+        }
         let Some((sx0, sy0, z0)) = project(tri.p[0]) else {
             continue;
         };
@@ -746,5 +864,31 @@ mod tests {
                 .count()
         };
         assert!(accent(&skeleton) < accent(&selected));
+    }
+
+    #[test]
+    fn picking_finds_bones_under_cursor() {
+        let rig = demo();
+        let pose = Pose::for_rig(&rig);
+        let mut picked = std::collections::HashSet::new();
+        for y in 0..24 {
+            for x in 0..24 {
+                if let Some(index) = pick_bone(
+                    &rig,
+                    &pose,
+                    Camera::default(),
+                    (x as f32 + 0.5) / 24.0,
+                    (y as f32 + 0.5) / 24.0,
+                ) {
+                    picked.insert(index);
+                }
+            }
+        }
+        assert!(picked.contains(&rig.bone_index("spine").unwrap()));
+        assert!(picked.len() >= 2);
+        assert_eq!(
+            pick_bone(&rig, &pose, Camera::default(), 0.001, 0.001),
+            None
+        );
     }
 }

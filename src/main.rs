@@ -365,12 +365,12 @@ fn setup_anatomy(ui: &AppWindow) {
     }));
 
     let latest: Arc<Mutex<Option<AnatomyRequest>>> = Arc::new(Mutex::new(None));
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
     let request: Arc<dyn Fn(AnatomyRequest) + Send + Sync> = {
         let latest = latest.clone();
         Arc::new(move |req| {
             *latest.lock().unwrap() = Some(req);
-            let _ = tx.send(());
+            let _ = tx.try_send(());
         })
     };
     let last_frame: Arc<Mutex<Option<image::RgbaImage>>> = Arc::new(Mutex::new(None));
@@ -634,6 +634,32 @@ fn setup_anatomy(ui: &AppWindow) {
                 refresh(0.0);
                 if let Some(ui) = w.upgrade() {
                     set_status(&ui, "Поза сброшена");
+                }
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            let w = w.clone();
+            ui.on_anatomy_pick(move |nx, ny| {
+                let picked = {
+                    let mut rt = rt.lock().unwrap();
+                    let pose = anatomy_effective_pose(&rt, 0.0);
+                    let picked = anatomy::pick_bone(&rt.rigs[rt.model], &pose, rt.camera, nx, ny);
+                    if let Some(index) = picked {
+                        rt.bone = index;
+                    }
+                    picked
+                };
+                if picked.is_some() {
+                    refresh(0.0);
+                    if let Some(ui) = w.upgrade() {
+                        let name = {
+                            let rt = rt.lock().unwrap();
+                            rt.rigs[rt.model].bone_label(rt.bone)
+                        };
+                        set_status(&ui, format!("Выбрана кость: {name}"));
+                    }
                 }
             });
         }
