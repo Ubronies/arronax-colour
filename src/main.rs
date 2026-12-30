@@ -93,34 +93,39 @@ fn setup_sphere(ui: &AppWindow) {
             let Some(Rgb { r, g, b }) = Rgb::from_hex(&hex) else {
                 return hex;
             };
-            ui.window()
-                .with_winit_window(|window| {
-                    let Ok(handle) = window.window_handle() else {
-                        return hex.clone();
-                    };
-                    let RawWindowHandle::Win32(owner) = handle.as_raw() else {
-                        return hex.clone();
-                    };
-                    let Ok(mut colors) = custom.try_borrow_mut() else {
-                        return hex.clone();
-                    };
-                    let mut dialog = CHOOSECOLORW {
-                        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-                        hwndOwner: HWND(owner.hwnd.get() as _),
-                        rgbResult: COLORREF(u32::from_le_bytes([r, g, b, 0])),
-                        lpCustColors: colors.as_mut_ptr(),
-                        Flags: CC_FULLOPEN | CC_RGBINIT,
-                        ..Default::default()
-                    };
-                    // Windows uses the caller-owned color buffer while this modal dialog is open.
-                    if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
-                        let [r, g, b, _] = dialog.rgbResult.0.to_le_bytes();
-                        Rgb::new(r, g, b).to_hex().into()
-                    } else {
-                        hex.clone()
-                    }
-                })
-                .unwrap_or(hex)
+            // Берём HWND и выходим из with_winit_window до показа модального диалога:
+            // внутри замыкания winit держит блокировку окна, и ChooseColorW зависает
+            // на скрытом окне «Цвет», так и не показав его.
+            let hwnd = ui.window().with_winit_window(|window| {
+                let Ok(handle) = window.window_handle() else {
+                    return None;
+                };
+                match handle.as_raw() {
+                    RawWindowHandle::Win32(owner) => Some(owner.hwnd.get() as isize),
+                    _ => None,
+                }
+            });
+            let Some(hwnd) = hwnd.flatten() else {
+                return hex;
+            };
+            let Ok(mut colors) = custom.try_borrow_mut() else {
+                return hex;
+            };
+            let mut dialog = CHOOSECOLORW {
+                lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+                hwndOwner: HWND(hwnd as _),
+                rgbResult: COLORREF(u32::from_le_bytes([r, g, b, 0])),
+                lpCustColors: colors.as_mut_ptr(),
+                Flags: CC_FULLOPEN | CC_RGBINIT,
+                ..Default::default()
+            };
+            // Windows uses the caller-owned color buffer while this modal dialog is open.
+            if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
+                let [r, g, b, _] = dialog.rgbResult.0.to_le_bytes();
+                Rgb::new(r, g, b).to_hex().into()
+            } else {
+                hex
+            }
         });
     }
     ui.on_sphere_hex(|text| {
