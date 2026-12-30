@@ -373,32 +373,31 @@ pub fn installer_args() -> [&'static str; 5] {
     ]
 }
 
-/// Скачивает установщик, сверяет размер/SHA-256 из GitHub Release и только после
-/// явного подтверждения пользователя запускает его. Неподписанный EXE не запускается
-/// вслепую; релизы без установщика/контрольной суммы отклоняются.
-pub fn download_and_install(info: &ReleaseInfo, confirm: impl FnOnce(&str) -> bool) -> Result<()> {
-    let Some(url) = info.installer_url.as_deref() else {
-        bail!("В релизе нет установщика — обновление отклонено (безопасность)");
-    };
-    let dir = std::env::temp_dir().join(format!("arronax-colour-update-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let data = download(url, info.installer_size, info.installer_sha256.as_deref())
-        .context("Не удалось скачать или проверить установщик обновления")?;
-    let setup = dir.join("ArronaxColour-Setup.exe");
-    std::fs::write(&setup, &data)?;
-    let warning = format!(
-        "Установщик Arronax Colour {} скачан с GitHub и прошёл проверку размера и SHA-256.\n\nЦифровая подпись издателя отсутствует, поэтому Windows не может подтвердить автора файла. Запустить установщик?",
-        info.version
-    );
-    if !confirm(&warning) {
-        let _ = std::fs::remove_file(&setup);
-        bail!("Обновление отменено пользователем");
+pub struct VerifiedInstaller(Vec<u8>);
+
+impl VerifiedInstaller {
+    pub fn download(info: &ReleaseInfo) -> Result<Self> {
+        let Some(url) = info.installer_url.as_deref() else {
+            bail!("В релизе нет установщика");
+        };
+        download(url, info.installer_size, info.installer_sha256.as_deref())
+            .map(Self)
+            .context("Не удалось скачать или проверить установщик обновления")
     }
-    let mut cmd = std::process::Command::new(&setup);
-    cmd.args(installer_args());
-    cmd.spawn()
-        .context("Не удалось запустить установщик обновления")?;
-    Ok(())
+
+    /// Вызывается после явного подтверждения в интерфейсе.
+    pub fn launch(self) -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("arronax-colour-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let setup = dir.join("ArronaxColour-Setup.exe");
+        std::fs::write(&setup, self.0)?;
+        std::process::Command::new(&setup)
+            .args(installer_args())
+            .spawn()
+            .context("Не удалось запустить установщик обновления")?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -133,14 +133,69 @@ fn setup_sphere(ui: &AppWindow) {
         slint::Color::from_rgb_u8(r, g, b)
     });
     ui.on_sphere_rgb(|c| Rgb::new(c.red(), c.green(), c.blue()).to_hex().into());
-    ui.on_render_sphere(|settings| rgba_to_slint(&sphere::render(settings.into())));
+    ui.on_render_sphere(|settings| {
+        let mut params: sphere::SphereParams = settings.into();
+        params.size = 96;
+        rgba_to_slint(&sphere::render(params))
+    });
+    // One worker, one outstanding frame pair, no backlog of mouse events.
+    type View = (sphere::SphereParams, f32, f32);
+    let (send, receive) = std::sync::mpsc::sync_channel::<[Option<View>; 2]>(1);
     let weak = ui.as_weak();
-    ui.on_copy_sphere(move |mut settings| {
+    std::thread::spawn(move || {
+        for views in receive {
+            let [live, reference] = views.map(|view| {
+                view.map(|(params, yaw, pitch)| sphere::render_view(params, yaw, pitch))
+            });
+            if weak
+                .upgrade_in_event_loop(move |ui| {
+                    if let Some(frame) = live {
+                        ui.set_sphere_frame(rgba_to_slint(&frame));
+                    }
+                    if let Some(frame) = reference {
+                        ui.set_sphere_reference_frame(rgba_to_slint(&frame));
+                    }
+                    ui.set_frame_busy(false);
+                    ui.invoke_request_frame();
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let previous = std::cell::Cell::new((None, None));
+    let weak = ui.as_weak();
+    ui.on_refresh_sphere(move |live, reference, comparing, yaw, pitch| {
+        let Some(ui) = weak.upgrade() else { return };
+        let next = (
+            Some((sphere::SphereParams::from(live), yaw, pitch)),
+            comparing.then(|| (sphere::SphereParams::from(reference), yaw, pitch)),
+        );
+        let (last_live, last_reference) = previous.get();
+        let views = [
+            next.0.filter(|_| next.0 != last_live),
+            next.1.filter(|_| next.1 != last_reference),
+        ];
+        if views != [None, None] {
+            if send.try_send(views).is_err() {
+                set_status(&ui, "Не удалось обновить предпросмотр сферы");
+                return;
+            }
+            ui.set_frame_busy(true);
+        }
+        previous.set(next);
+    });
+    let weak = ui.as_weak();
+    ui.on_copy_sphere(move |mut settings, yaw, pitch| {
         let Some(ui) = weak.upgrade() else { return };
         next_copy_generation();
         settings.size = 560;
-        match copy_rgba_to_clipboard(&ui, &sphere::render(settings.into())) {
-            Ok(()) => set_status(&ui, "Сфера скопирована · 560 × 560"),
+        match copy_rgba_to_clipboard(&ui, &sphere::render_view(settings.into(), yaw, pitch)) {
+            Ok(()) => set_status(
+                &ui,
+                "Сфера скопирована целиком · 560 × 560 · текущий ракурс",
+            ),
             Err(e) => set_status(&ui, format!("Копирование сферы: {e:#}")),
         }
     });
@@ -1494,6 +1549,9 @@ fn start_check(
     quiet: bool,
 ) {
     if let Some(ui) = weak.upgrade() {
+        if ui.get_update_busy() {
+            return;
+        }
         ui.set_update_busy(true);
         if !quiet {
             ui.set_update_text("Проверка…".into());
@@ -2282,36 +2340,32 @@ fn main() -> anyhow::Result<()> {
     {
         let w = ui.as_weak();
         let p = pending.clone();
+        let verified = Arc::new(Mutex::new(None));
+        let ready = verified.clone();
         ui.on_install_update(move || {
             let info = p.lock().ok().and_then(|g| g.clone());
             let Some(info) = info else {
                 return;
             };
             let Some(ui) = w.upgrade() else { return };
+            if ui.get_update_busy() {
+                return;
+            }
             ui.set_update_busy(true);
             ui.set_update_text("Загрузка…".into());
             ui.set_status(format!("Скачиваем версию {} с GitHub…", info.version).into());
             let weak = w.clone();
+            let ready = ready.clone();
             std::thread::spawn(move || {
-                let res = update::download_and_install(&info, |warning| {
-                    rfd::MessageDialog::new()
-                        .set_title("Подтверждение обновления")
-                        .set_description(warning)
-                        .set_buttons(rfd::MessageButtons::YesNo)
-                        .set_level(rfd::MessageLevel::Warning)
-                        .show()
-                        == rfd::MessageDialogResult::Yes
-                });
+                let res = update::VerifiedInstaller::download(&info);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = weak.upgrade() else { return };
                     match res {
-                        Ok(()) => {
-                            ui.set_update_text("Перезапуск…".into());
-                            ui.set_status(
-                                "Установщик проверен по SHA-256 и передан системе. Приложение закроется и запустится заново."
-                                    .into(),
-                            );
-                            let _ = slint::quit_event_loop();
+                        Ok(installer) => {
+                            *ready.lock().unwrap() = Some(installer);
+                            ui.set_update_ready_version(info.version.to_string().into());
+                            ui.set_update_text("Готово к установке".into());
+                            set_status(&ui, "Обновление скачано и проверено");
                         }
                         Err(e) => {
                             ui.set_update_busy(false);
@@ -2321,6 +2375,31 @@ fn main() -> anyhow::Result<()> {
                     }
                 });
             });
+        });
+        let w = ui.as_weak();
+        ui.on_confirm_update(move |install| {
+            let Some(ui) = w.upgrade() else { return };
+            let Some(installer) = verified.lock().unwrap().take() else {
+                return;
+            };
+            ui.set_update_ready_version("".into());
+            if !install {
+                ui.set_update_busy(false);
+                ui.set_update_text("Обновление отложено".into());
+                set_status(&ui, "Установщик не запущен");
+                return;
+            }
+            match installer.launch() {
+                Ok(()) => {
+                    ui.set_update_text("Перезапуск…".into());
+                    let _ = slint::quit_event_loop();
+                }
+                Err(e) => {
+                    ui.set_update_busy(false);
+                    ui.set_update_text("Ошибка обновления".into());
+                    set_status(&ui, format!("Не удалось обновить: {e}"));
+                }
+            }
         });
     }
 

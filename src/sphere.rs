@@ -22,18 +22,18 @@ struct Beam {
 }
 
 impl Light {
-    fn beam(self) -> Option<Beam> {
+    fn beam(self, view: impl Fn([f32; 3]) -> [f32; 3]) -> Option<Beam> {
         if !self.enabled || self.intensity <= 0.0 {
             return None;
         }
         let intensity = self.intensity.clamp(0.0, 2.0);
         let azimuth = self.azimuth.clamp(-180.0, 180.0).to_radians();
         let elevation = self.elevation.clamp(-90.0, 90.0).to_radians();
-        let direction = [
+        let direction = view([
             azimuth.sin() * elevation.cos(),
             elevation.sin(),
             azimuth.cos() * elevation.cos(),
-        ];
+        ]);
         let half = [direction[0], direction[1], direction[2] + 1.0];
         let half_length = dot(half, half).sqrt().max(f32::EPSILON);
         let half = half.map(|v| v / half_length);
@@ -96,7 +96,17 @@ fn tone(value: f32) -> f32 {
     }
 }
 
-pub fn render(mut params: SphereParams) -> RgbaImage {
+pub fn render(params: SphereParams) -> RgbaImage {
+    render_view(params, 0.0, 0.0)
+}
+
+pub fn render_view(mut params: SphereParams, yaw: f32, pitch: f32) -> RgbaImage {
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sp, cp) = pitch.to_radians().sin_cos();
+    let view = |[x, y, z]: [f32; 3]| {
+        let depth = x * sy + z * cy;
+        [x * cy - z * sy, y * cp - depth * sp, y * sp + depth * cp]
+    };
     if params.neutral {
         params.reflection = Rgb::new(255, 255, 255);
         for light in &mut params.lights {
@@ -104,7 +114,11 @@ pub fn render(mut params: SphereParams) -> RgbaImage {
         }
     }
     let base = linear(params.base);
-    let lights: Vec<_> = params.lights.into_iter().filter_map(Light::beam).collect();
+    let lights: Vec<_> = params
+        .lights
+        .into_iter()
+        .filter_map(|light| light.beam(view))
+        .collect();
     let reflection = linear(params.reflection);
     let roughness = params.roughness.clamp(0.0, 1.0);
     let (diffuse, gloss, reflectivity, roughness) = match params.material {
@@ -116,9 +130,10 @@ pub fn render(mut params: SphereParams) -> RgbaImage {
     let environment_power = 2.0 + 0.45 / (roughness * roughness);
     let specular_color = if params.material == 2 { base } else { [1.0; 3] };
     // Ограничиваем стоимость кадра на больших мониторах.
-    let size = params.size.clamp(240, 560) as u32;
+    let size = params.size.clamp(96, 560) as u32;
     let center = size as f32 * 0.5;
     let radius = size as f32 * 0.455;
+    let softbox_direction = view([0.72, 0.48, 0.50]);
 
     RgbaImage::from_fn(size, size, |x, y| {
         let nx = (x as f32 + 0.5 - center) / radius;
@@ -134,7 +149,7 @@ pub fn render(mut params: SphereParams) -> RgbaImage {
         let normal = [nx, ny, nz];
         let reflected_view = [2.0 * nz * nx, 2.0 * nz * ny, 2.0 * nz * nz - 1.0];
         // Мягкий студийный источник проявляет форму блика даже при выключенной лампе.
-        let softbox = dot(reflected_view, [0.72, 0.48, 0.50])
+        let softbox = dot(reflected_view, softbox_direction)
             .clamp(0.0, 1.0)
             .powf(environment_power);
         let edge = (1.0 - nz).powi(3);
@@ -189,6 +204,29 @@ mod tests {
             reflection: Rgb::new(171, 209, 250),
             roughness: 0.32,
         }
+    }
+
+    #[test]
+    fn orbit_changes_lighting_but_preserves_the_silhouette() {
+        let original = render(sample());
+        let moved = render_view(sample(), 65.0, -25.0);
+        assert_ne!(original, moved);
+        assert!(original
+            .pixels()
+            .zip(moved.pixels())
+            .all(|(a, b)| a[3] == b[3]));
+    }
+
+    #[test]
+    fn camera_moves_softbox_even_with_lights_off() {
+        let mut scene = sample();
+        scene.lights[0].enabled = false;
+        assert_ne!(render(scene), render_view(scene, 90., 0.));
+        assert_ne!(render(scene), render_view(scene, 0., 45.));
+        scene.reflection = Rgb::new(0, 0, 0);
+        assert_eq!(render(scene), render_view(scene, 90., 45.));
+        scene.lights[0].enabled = true;
+        assert_ne!(render(scene), render_view(scene, 90., 45.));
     }
 
     #[test]

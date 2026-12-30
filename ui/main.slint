@@ -50,6 +50,22 @@ component Hint inherits Label { color: Theme.muted; font-size: 13px; }
 component Heading inherits Label { font-size: 20px; font-weight: 600; }
 component Rule inherits Rectangle { height: 1px; background: Theme.line; }
 
+component SpherePane inherits Rectangle {
+    in property <image> frame;
+    in property <float> zoom;
+    in property <string> caption;
+    horizontal-stretch: 1; clip: true;
+    Image {
+        width: parent.width * root.zoom; height: parent.height * root.zoom;
+        image-fit: contain; source: root.frame;
+    }
+    if root.caption != "" : Rectangle {
+        y: 4px; width: 112px; height: 26px; border-radius: 6px;
+        background: #1d1f23ed;
+        Label { text: root.caption; horizontal-alignment: center; }
+    }
+}
+
 component Hit inherits FocusScope {
     in property <string> label;
     in property <bool> checkable;
@@ -415,6 +431,31 @@ export component AppWindow inherits Window {
     callback open-work-link(string);
     in-out property <int> page;
     pure callback render-sphere(SphereSettings) -> image;
+    callback refresh-sphere(SphereSettings, SphereSettings, bool, float, float);
+    in property <bool> frame-busy;
+    in property <image> sphere-frame;
+    in property <image> sphere-reference-frame;
+    private property <float> view-yaw;
+    private property <float> view-pitch;
+    private property <float> view-scale: 1;
+    function zoom-view(delta: float) {
+        view-scale = clamp(round((view-scale + delta) * 10) / 10, 0.6, 1.8);
+    }
+    function reset-view() {
+        view-yaw = 0; view-pitch = 0; view-scale = 1;
+    }
+    // Пока кадр считается, параметры остаются в интерфейсе. По готовности берём последние.
+    public function request-frame() {
+        if page == 4 && !frame-busy {
+            refresh-sphere(studio, frozen, comparing, view-yaw, view-pitch);
+        }
+    }
+    changed page => { request-frame(); }
+    changed studio => { request-frame(); }
+    changed comparing => { request-frame(); }
+    changed frozen => { request-frame(); }
+    changed view-yaw => { request-frame(); }
+    changed view-pitch => { request-frame(); }
     pure callback sphere-hex(string) -> string;
     pure callback sphere-color(string) -> color;
     callback pick-sphere-color(string) -> string;
@@ -434,7 +475,7 @@ export component AppWindow inherits Window {
         key: lights[0], fill: lights[1], rim: lights[2],
         reflection: sphere-reflection, neutral: sphere-neutral, roughness: sphere-roughness / 100
     };
-    callback copy-sphere(SphereSettings);
+    callback copy-sphere(SphereSettings, float, float);
     public function restore-studio(s: SphereSettings) {
         sphere-material = s.material; sphere-base = s.base; sphere-roughness = s.roughness * 100;
         sphere-neutral = s.neutral; sphere-reflection = s.reflection;
@@ -464,6 +505,7 @@ export component AppWindow inherits Window {
     in-out property <string> status;
     in property <string> app-version;
     in property <string> update-text;
+    in property <string> update-ready-version;
     in property <bool> update-available;
     in property <bool> update-busy;
 
@@ -561,6 +603,7 @@ export component AppWindow inherits Window {
     callback export-image();
     callback check-update();
     callback install-update();
+    callback confirm-update(bool);
     callback search-images();
     callback select-ref(int);
     callback copy-ref-image();
@@ -624,7 +667,7 @@ export component AppWindow inherits Window {
                                 i == 1 ? "Выберите цвет на круге — комплект гармонии подберётся сам. Маркеры можно перетаскивать и выбирать." :
                                 i == 2 ? (root.ready ? "Нажмите на строку цвета, чтобы скопировать HEX" : "Выберите файл или перетащите его в окно") :
                                 i == 3 ? (root.search-results.length == 0 ? "Поиск референсов по рабочей палитре" : root.search-message) :
-                                i == 5 ? "Подборки хранятся на этом компьютере" : "Выберите лампу в списке или на схеме. Нажмите на образец цвета, чтобы открыть палитру.";
+                                i == 5 ? "Подборки хранятся на этом компьютере" : "Перетаскивайте сферу для поворота. Колесо мыши меняет масштаб.";
                         }
                     }
                 }
@@ -636,13 +679,40 @@ export component AppWindow inherits Window {
                     quiet: !root.update-available;
                     selected: root.update-available;
                     disabled: root.update-busy;
-                    label: root.update-busy ? (root.update-text == "Загрузка…" ? "Загрузка…" : "Проверка…") :
+                    label: root.update-ready-version != "" ? "Обновление готово" :
+                        root.update-busy ? (root.update-text == "Загрузка…" ? "Загрузка…" : "Проверка…") :
                         root.update-available ? "Установить обновление" : "Проверить обновления";
                     clicked => {if root.update-available {root.install-update();} else {root.check-update();}}
                 }
             }
         }
         Rule {}
+        if root.update-ready-version != "" : Rectangle {
+            height: 82px;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: 28px; padding-right: 28px; spacing: 12px;
+                VerticalLayout {
+                    alignment: center; spacing: 4px; horizontal-stretch: 1;
+                    Label {
+                        text: "Arronax Colour " + root.update-ready-version + " готов к установке";
+                        font-weight: 600;
+                    }
+                    Hint {
+                        text: "Размер и SHA-256 сверены с GitHub. Цифровой подписи издателя нет.";
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Action { label: "Позже"; width: 90px; clicked => { root.confirm-update(false); } }
+                        Action { label: "Установить и перезапустить"; width: 228px; primary: true; clicked => { root.confirm-update(true); } }
+                    }
+                }
+            }
+        }
         Rectangle {
             vertical-stretch: 1;
             if root.page == 5 : HorizontalLayout {
@@ -673,7 +743,7 @@ export component AppWindow inherits Window {
                     Heading { text: root.work-name == "" ? "Создайте первую подборку" : root.work-name; }
                     Hint { text: "Храните вместе палитры, ссылки на работы и настройки сферы. Снимки добавляются в выбранную подборку."; wrap: word-wrap; }
                     if root.work-name != "" : HorizontalLayout {
-                        spacing: 8px; height: 37px;
+                        spacing: 8px; height: 37px; alignment: start;
                         Action { label: "Сохранить палитру"; disabled: root.palette.length == 0; clicked => {root.save-work(root.work-name,0);} }
                         Action { label: "Сохранить референс"; disabled: root.search-selected < 0; clicked => {root.save-work(root.work-name,1);} }
                         Action { label: "Сохранить свет"; clicked => {root.save-work(root.work-name,2);} }
@@ -1468,24 +1538,44 @@ export component AppWindow inherits Window {
                         background: root.backdrop == 0 ? #24262a : root.backdrop == 1 ? #858585 : #eeeeee;
                         HorizontalLayout {
                             padding: 6px; spacing: 6px;
-                            if root.comparing : Rectangle {
-                                horizontal-stretch: 1;
-                                Image { width: 100%; height: 100%; image-fit: contain; source: root.render-sphere(root.frozen); }
-                                Label { y: 6px; text: "A  ·  " + root.frozen.base; color: root.backdrop == 0 ? white : black; }
+                            if root.comparing : SpherePane {
+                                zoom: root.view-scale; frame: root.sphere-reference-frame;
+                                caption: "A  ·  " + root.frozen.base;
                             }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                Image { width: 100%; height: 100%; image-fit: contain; source: root.render-sphere(root.studio); }
-                                if root.comparing : Label { y: 6px; text: "B  ·  " + root.studio.base; color: root.backdrop == 0 ? white : black; }
+                            SpherePane {
+                                zoom: root.view-scale; frame: root.sphere-frame;
+                                caption: root.comparing ? "B  ·  " + root.studio.base : "";
                             }
                         }
-                        // Вид сверху. Камера внизу, 0° прямо перед сферой.
+                        TouchArea {
+                            property <float> start-yaw;
+                            property <float> start-pitch;
+                            mouse-cursor: self.pressed ? grabbing : grab;
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                    self.start-yaw = root.view-yaw;
+                                    self.start-pitch = root.view-pitch;
+                                }
+                            }
+                            moved => {
+                                if self.pressed {
+                                    root.view-yaw = mod(self.start-yaw - (self.mouse-x - self.pressed-x) / 2px + 180, 360) - 180;
+                                    root.view-pitch = clamp(self.start-pitch + (self.mouse-y - self.pressed-y) / 2px, -80, 80);
+                                }
+                            }
+                            scroll-event(event) => {
+                                if event.delta-y == 0px { return reject; }
+                                root.zoom-view(event.delta-y > 0px ? 0.1 : -0.1);
+                                return accept;
+                            }
+                        }
+                        // Вид сверху показывает камеру относительно ламп.
                         if !root.comparing : map := Rectangle {
                             background: #24262ae0; border-radius: 8px;
-                            x: 16px; y: 16px; width: 90px; height: 118px;
+                            x: 10px; y: 10px; width: 124px; height: 146px;
                             Hint { y: 0px; height: 18px; text: "Вид сверху"; horizontal-alignment: center; }
                             orbit := Rectangle {
-                                y: 31px; width: 62px; height: 62px; border-radius: 31px;
+                                y: 51px; width: 62px; height: 62px; border-radius: 31px;
                                 border-width: 1px; border-color: #676a70;
                                 Rectangle { width: 22px; height: 22px; border-radius: 11px; background: #858991; }
                                 for light[i] in root.lights : Rectangle {
@@ -1505,7 +1595,11 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            Icon { y: 103px; ink: Theme.muted; drawing: "M3 8 H7 L9 5 H15 L17 8 H21 V20 H3 Z M16 14 A4 4 0 1 1 8 14 A4 4 0 1 1 16 14"; }
+                            Icon {
+                                x: 53px + 51px * sin(root.view-yaw * 1deg);
+                                y: 73px + 51px * cos(root.view-yaw * 1deg);
+                                ink: Theme.ink; drawing: "M3 8 H7 L9 5 H15 L17 8 H21 V20 H3 Z M16 14 A4 4 0 1 1 8 14 A4 4 0 1 1 16 14";
+                            }
                         }
                         if !root.comparing : Action {
                             x: parent.width - self.width - 10px; y: 10px;
@@ -1516,8 +1610,19 @@ export component AppWindow inherits Window {
                                 root.sphere-base = "#D98E71"; root.sphere-reflection = "#A4BFFF";
                                 root.lights = root.default-lights(); root.active-light = 0;
                                 root.sphere-neutral = false; root.sphere-reset += 1;
+                                root.reset-view();
                                 root.status = "Восстановлены настройки сферы";
                             }
+                        }
+                        HorizontalLayout {
+                            x: parent.width - self.width - 10px; y: parent.height - self.height - 10px;
+                            width: self.preferred-width; height: 32px; spacing: 4px;
+                            Action { label: "Отдалить"; icon-only: true; icon: "M5 12 H19"; size: 32px; width: 32px; disabled: root.view-scale <= 0.6; clicked => { root.zoom-view(-0.1); } }
+                            Action {
+                                label: "Сброс вида · " + round(root.view-scale * 100) + "%";
+                                size: 32px; width: 150px; clicked => { root.reset-view(); }
+                            }
+                            Action { label: "Приблизить"; icon-only: true; icon: "M5 12 H19 M12 5 V19"; size: 32px; width: 32px; disabled: root.view-scale >= 1.8; clicked => { root.zoom-view(0.1); } }
                         }
                     }
                     HorizontalLayout {
@@ -1530,7 +1635,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         if root.comparing : Action { label: "Вернуть A"; size: 32px; clicked => {root.restore-studio(root.frozen);} }
-                        Action { label: root.comparing ? "Копировать B" : "Копировать сферу"; size: 32px; clicked => {root.copy-sphere(root.studio);} }
+                        Action { label: root.comparing ? "Копировать B" : "Копировать сферу"; size: 32px; clicked => {root.copy-sphere(root.studio, root.view-yaw, root.view-pitch);} }
                         Rectangle { horizontal-stretch: 1; }
                         Hint { text: "Фон"; }
                         for tint[i] in [#24262a,#858585,#eeeeee] : Rectangle {
@@ -1733,7 +1838,8 @@ export component AppWindow inherits Window {
         }
         Rule {}
         HorizontalLayout {
-            height: 38px; padding-left: 28px; padding-right: 28px; spacing: 16px;
+            height: 38px; padding-top: 5px; padding-bottom: 5px;
+            padding-left: 28px; padding-right: 28px; spacing: 16px;
             Hint { text: root.status; horizontal-stretch: 1; }
             if root.page != 5 : Action {
                 label: root.page == 4 ? "Сохранить свет" : root.page == 3 && root.search-selected >= 0 ? "В подборку" : "Палитру в подборку";
