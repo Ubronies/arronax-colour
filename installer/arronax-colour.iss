@@ -4,7 +4,7 @@
 
 #define MyAppName "Arronax Colour"
 #define MyAppExe "arronax-colour.exe"
-#define MyAppVersion "0.19.0"
+#define MyAppVersion "0.20.0"
 #define MyAppPublisher "Rusty Inc"
 #define MyAppGroup "Rusty Inc"
 
@@ -40,6 +40,8 @@ Name: "desktopicon"; Description: "Создать ярлык на рабочем
 
 [Files]
 Source: "..\publish\release\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\skull-search\models\*.obj"; DestDir: "{app}\assets\skull-search\models"; Flags: ignoreversion
+Source: "..\assets\skull-search\LICENSE-x6ud-MIT.txt"; DestDir: "{app}\assets\skull-search"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; IconFilename: "{app}\{#MyAppExe}"

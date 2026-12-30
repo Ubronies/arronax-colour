@@ -1,6 +1,6 @@
 [package]
 name = "arronax-colour"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
 description = "Десктопный аналог Adobe Color: цветовой круг, палитры и извлечение цветов из изображений"
 build = "build.rs"
