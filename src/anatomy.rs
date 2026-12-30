@@ -439,8 +439,8 @@ fn build_mesh(rig: &Rig, pose: &Pose, layer: Layer, selected: Option<usize>) -> 
                 xf.p,
                 Vec3(r, r, r),
                 [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                if selected == Some(i) {
-                    selected_color
+                if selected == Some(i) || bone.length < 0.05 {
+                    color
                 } else {
                     joint_color
                 },

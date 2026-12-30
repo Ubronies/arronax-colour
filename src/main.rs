@@ -9,6 +9,7 @@ mod extract;
 mod generator;
 mod palette;
 mod search;
+mod skull;
 mod sphere;
 mod update;
 
@@ -715,6 +716,449 @@ fn setup_anatomy(ui: &AppWindow) {
                 }
             });
         }
+    }
+}
+
+const SKULL_SPECIES_LABELS: &[(&str, &str)] = &[
+    ("african-wild-dog", "Африканская дикая собака"),
+    ("alligator", "Аллигатор"),
+    ("badger", "Барсук"),
+    ("bat", "Летучая мышь"),
+    ("boar", "Кабан"),
+    ("cat", "Кошка"),
+    ("cattle", "Корова"),
+    ("cheetah", "Гепард"),
+    ("deer", "Олень"),
+    ("doberman", "Доберман"),
+    ("eagle", "Орёл"),
+    ("ferret", "Хорёк"),
+    ("fox", "Лиса"),
+    ("frog", "Лягушка"),
+    ("german-shepherd", "Немецкая овчарка"),
+    ("goat", "Коза"),
+    ("grizzly", "Медведь гризли"),
+    ("hare", "Заяц"),
+    ("hawk", "Ястреб"),
+    ("horse", "Лошадь"),
+    ("husky", "Хаски"),
+    ("hyena", "Гиена"),
+    ("killer-whale", "Косатка"),
+    ("labrador", "Лабрадор"),
+    ("leopard", "Леопард"),
+    ("lion", "Лев"),
+    ("lizard", "Ящерица"),
+    ("lynx", "Рысь"),
+    ("opossum", "Опоссум"),
+    ("pig", "Свинья"),
+    ("polar-bear", "Белый медведь"),
+    ("rabbit", "Кролик"),
+    ("raccoon", "Енот"),
+    ("rat", "Крыса"),
+    ("raven", "Ворон"),
+    ("reindeer", "Северный олень"),
+    ("rhino", "Носорог"),
+    ("river-otter", "Выдра"),
+    ("sheep", "Овца"),
+    ("skunk", "Скунс"),
+    ("snake", "Змея"),
+    ("squirrel", "Белка"),
+    ("tiger", "Тигр"),
+    ("wolf", "Волк"),
+];
+
+fn skull_species_label(tag: &str) -> String {
+    SKULL_SPECIES_LABELS
+        .iter()
+        .find(|(id, _)| *id == tag)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| {
+            let mut chars = tag.replace('-', " ").chars().collect::<Vec<_>>();
+            if let Some(first) = chars.first_mut() {
+                *first = first.to_ascii_uppercase();
+            }
+            chars.into_iter().collect()
+        })
+}
+
+struct SkullState {
+    photos: Arc<Vec<skull::PhotoRecord>>,
+    species_tags: Vec<String>,
+    species: usize,
+    models: Vec<skull::SkullModel>,
+    model: usize,
+    mesh: Option<Arc<skull::SkullMesh>>,
+    rotation: [f32; 3],
+    zoom: f32,
+    search_generation: u64,
+}
+
+fn skull_state_labels(ui: &AppWindow, state: &SkullState) {
+    let species = if state.species == 0 {
+        "Все виды".to_string()
+    } else {
+        skull_species_label(&state.species_tags[state.species - 1])
+    };
+    ui.set_skull_species_label(species.into());
+    if let Some(model) = state.models.get(state.model) {
+        ui.set_skull_model_name(model.name.clone().into());
+        ui.set_skull_model_has_origin(!model.origin.is_empty());
+    } else {
+        ui.set_skull_model_name("Модели не найдены".into());
+        ui.set_skull_model_has_origin(false);
+    }
+    ui.set_skull_rx(state.rotation[0]);
+    ui.set_skull_ry(state.rotation[1]);
+    ui.set_skull_rz(state.rotation[2]);
+}
+
+fn setup_skull(ui: &AppWindow) {
+    let photos = Arc::new(skull::load_photos());
+    let species_tags = skull::species_tags(&photos);
+    let models = skull::load_models();
+    let dir = skull::models_dir();
+    let mesh = models
+        .first()
+        .and_then(|model| dir.as_ref().map(|d| d.join(&model.file)))
+        .and_then(|path| skull::load_obj(&path).ok())
+        .map(Arc::new);
+    let state = Arc::new(Mutex::new(SkullState {
+        photos,
+        species_tags,
+        species: 0,
+        models,
+        model: 0,
+        mesh,
+        rotation: [0.0; 3],
+        zoom: 1.0,
+        search_generation: 0,
+    }));
+    ui.set_skull_photos(model(std::iter::empty::<SkullPhoto>()));
+    {
+        let st = state.lock().unwrap();
+        skull_state_labels(ui, &st);
+        if st.mesh.is_none() {
+            ui.set_skull_message(
+                "3D-модели черепов не найдены в assets/skull-search/models.".into(),
+            );
+        }
+    }
+    type SkullRenderArgs = (Arc<skull::SkullMesh>, [f32; 3], f32);
+    type SkullRenderer = Arc<dyn Fn(Arc<skull::SkullMesh>, [f32; 3], f32) + Send + Sync>;
+    let latest: Arc<Mutex<Option<SkullRenderArgs>>> = Arc::new(Mutex::new(None));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let request: SkullRenderer = {
+        let latest = latest.clone();
+        Arc::new(move |mesh, rotation, zoom| {
+            *latest.lock().unwrap() = Some((mesh, rotation, zoom));
+            let _ = tx.try_send(());
+        })
+    };
+    {
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            for () in rx {
+                let Some((mesh, rotation, zoom)) = latest.lock().unwrap().take() else {
+                    continue;
+                };
+                let img = skull::render_skull(&mesh, rotation, zoom, 520);
+                if weak
+                    .upgrade_in_event_loop(move |ui| ui.set_skull_frame(rgba_to_slint(&img)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+    let render = {
+        let state = state.clone();
+        let request = request.clone();
+        move || {
+            let st = state.lock().unwrap();
+            if let Some(mesh) = st.mesh.clone() {
+                request(mesh, st.rotation, st.zoom);
+            }
+        }
+    };
+    if let Ok(st) = state.lock() {
+        if let Some(mesh) = st.mesh.clone() {
+            request(mesh, st.rotation, st.zoom);
+        }
+    }
+    {
+        let state = state.clone();
+        let render = render.clone();
+        let w = ui.as_weak();
+        ui.on_skull_orbit(move |dx, dy| {
+            {
+                let mut st = state.lock().unwrap();
+                st.rotation[1] = (st.rotation[1] + dx * 0.6 + 180.0).rem_euclid(360.0) - 180.0;
+                st.rotation[0] = (st.rotation[0] + dy * 0.6).clamp(-180.0, 180.0);
+            }
+            if let Some(ui) = w.upgrade() {
+                skull_state_labels(&ui, &state.lock().unwrap());
+            }
+            render();
+        });
+    }
+    {
+        let state = state.clone();
+        let render = render.clone();
+        ui.on_skull_zoom(move |delta| {
+            {
+                let mut st = state.lock().unwrap();
+                st.zoom = (st.zoom + delta).clamp(0.5, 2.5);
+            }
+            render();
+        });
+    }
+    {
+        let state = state.clone();
+        let render = render.clone();
+        let w = ui.as_weak();
+        ui.on_skull_reset(move || {
+            {
+                let mut st = state.lock().unwrap();
+                st.rotation = [0.0; 3];
+                st.zoom = 1.0;
+            }
+            if let Some(ui) = w.upgrade() {
+                skull_state_labels(&ui, &state.lock().unwrap());
+            }
+            render();
+        });
+    }
+    {
+        let state = state.clone();
+        let render = render.clone();
+        let w = ui.as_weak();
+        ui.on_skull_set_rotation(move |rx, ry, rz| {
+            {
+                let mut st = state.lock().unwrap();
+                st.rotation = [rx.round(), ry.round(), rz.round()];
+            }
+            if let Some(ui) = w.upgrade() {
+                skull_state_labels(&ui, &state.lock().unwrap());
+            }
+            render();
+        });
+    }
+    {
+        let state = state.clone();
+        let w = ui.as_weak();
+        ui.on_skull_step_species(move |delta| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut st = state.lock().unwrap();
+            let count = st.species_tags.len() + 1;
+            st.species = (st.species as i32 + delta).rem_euclid(count as i32) as usize;
+            skull_state_labels(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let w = ui.as_weak();
+        ui.on_skull_select_species_tag(move |tag| {
+            let Some(ui) = w.upgrade() else { return };
+            let mut st = state.lock().unwrap();
+            let wanted = tag.to_string();
+            st.species = if wanted == "dog" {
+                // В разметке x6ud собаки — отдельные породы и африканская дикая собака.
+                st.species_tags
+                    .iter()
+                    .position(|t| {
+                        matches!(
+                            t.as_str(),
+                            "doberman" | "german-shepherd" | "labrador" | "husky"
+                        )
+                    })
+                    .map(|i| i + 1)
+                    .unwrap_or(0)
+            } else {
+                st.species_tags
+                    .iter()
+                    .position(|t| *t == wanted)
+                    .map(|i| i + 1)
+                    .unwrap_or(0)
+            };
+            skull_state_labels(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let render = render.clone();
+        let w = ui.as_weak();
+        ui.on_skull_step_model(move |delta| {
+            let Some(ui) = w.upgrade() else { return };
+            let (model_index, mesh) = {
+                let mut st = state.lock().unwrap();
+                if st.models.is_empty() {
+                    return;
+                }
+                let count = st.models.len() as i32;
+                st.model = (st.model as i32 + delta).rem_euclid(count) as usize;
+                let model = st.models[st.model].clone();
+                drop(st);
+                let mesh = skull::models_dir()
+                    .map(|dir| dir.join(&model.file))
+                    .and_then(|path| skull::load_obj(&path).ok())
+                    .map(Arc::new);
+                let mut st = state.lock().unwrap();
+                st.mesh = mesh.clone();
+                (st.model, mesh)
+            };
+            {
+                let st = state.lock().unwrap();
+                skull_state_labels(&ui, &st);
+            }
+            if mesh.is_some() {
+                let _ = model_index;
+                render();
+                set_status(&ui, "Череп загружен — поверните его мышью или ползунками");
+            } else {
+                ui.set_skull_message("Не удалось загрузить OBJ-модель черепа.".into());
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let w = ui.as_weak();
+        ui.on_skull_open_model_origin(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let origin = {
+                let st = state.lock().unwrap();
+                st.models
+                    .get(st.model)
+                    .map(|m| m.origin.clone())
+                    .unwrap_or_default()
+            };
+            if let Err(e) = open_external_url(&origin) {
+                set_status(&ui, format!("Не удалось открыть ссылку автора: {e:#}"));
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let w = ui.as_weak();
+        ui.on_skull_search(move || {
+            let Some(ui) = w.upgrade() else { return };
+            if ui.get_skull_searching() {
+                return;
+            }
+            let (generation, matches, photos, rotation) = {
+                let mut st = state.lock().unwrap();
+                st.search_generation = st.search_generation.wrapping_add(1);
+                let rotation = st.rotation;
+                let species_tag = if st.species == 0 {
+                    None
+                } else {
+                    st.species_tags.get(st.species - 1).cloned()
+                };
+                let matches = skull::search(&st.photos, species_tag.as_deref(), rotation);
+                (
+                    st.search_generation,
+                    matches,
+                    st.photos.clone(),
+                    rotation,
+                )
+            };
+            let _ = rotation;
+            ui.set_skull_searching(true);
+            ui.set_skull_message(format!("Подбираем фото по ракурсу… ({} кандидатов)", matches.len()).into());
+            ui.set_skull_photos(model(std::iter::empty::<SkullPhoto>()));
+            let weak = w.clone();
+            let state_bg = state.clone();
+            std::thread::spawn(move || {
+                type Item = (String, String, String, image::RgbaImage);
+                let items: Vec<Item> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = matches
+                        .into_iter()
+                        .map(|m| {
+                            let photos = photos.clone();
+                            scope.spawn(move || -> Option<Item> {
+                                let record = &photos[m.index];
+                                let bytes = search::download_bytes(&record.url, 16 * 1024 * 1024, 12)
+                                    .ok()?;
+                                let img = image::load_from_memory(&bytes).ok()?;
+                                let sx = img.width() as f32 / record.w.max(1.0);
+                                let sy = img.height() as f32 / record.h.max(1.0);
+                                let size = record.cs.max(1.0);
+                                let x = (record.cx * sx).clamp(0.0, img.width() as f32 - 1.0) as u32;
+                                let y = (record.cy * sy).clamp(0.0, img.height() as f32 - 1.0) as u32;
+                                let w = (size * sx).round().max(16.0) as u32;
+                                let h = (size * sy).round().max(16.0) as u32;
+                                let w = w.min(img.width().saturating_sub(x)).max(1);
+                                let h = h.min(img.height().saturating_sub(y)).max(1);
+                                let cropped = img.crop_imm(x, y, w, h).to_rgba8();
+                                let thumb = if cropped.width() > 220 || cropped.height() > 220 {
+                                    image::DynamicImage::ImageRgba8(cropped)
+                                        .thumbnail(220, 220)
+                                        .into_rgba8()
+                                } else {
+                                    cropped
+                                };
+                                let id = skull::flickr_id(&record.url)
+                                    .unwrap_or_else(|| "?".to_string());
+                                let title = format!("Фото Flickr #{id}");
+                                let link = format!(
+                                    "https://www.flickr.com/photo.gne?id={}",
+                                    if id == "?" { "" } else { &id }
+                                );
+                                let author = record
+                                    .au
+                                    .clone()
+                                    .unwrap_or_else(|| "Flickr · права у автора".to_string());
+                                Some((title, author, link, thumb))
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok().flatten())
+                        .collect()
+                });
+                if items.is_empty() {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        let current = state_bg.lock().unwrap().search_generation == generation;
+                        if !current {
+                            return;
+                        }
+                        ui.set_skull_searching(false);
+                        let msg = "Не удалось загрузить фотографии — проверьте интернет и повторите поиск.";
+                        ui.set_skull_message(msg.into());
+                        set_status(&ui, msg);
+                    });
+                    return;
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    let total = {
+                        let st = state_bg.lock().unwrap();
+                        if st.search_generation != generation {
+                            return;
+                        }
+                        st.photos.len()
+                    };
+                    let photos: Vec<SkullPhoto> = items
+                        .into_iter()
+                        .map(|(title, author, link, img)| SkullPhoto {
+                            title: title.into(),
+                            author: author.into(),
+                            link: link.into(),
+                            photo: rgba_to_slint(&img),
+                        })
+                        .collect();
+                    let shown = photos.len();
+                    ui.set_skull_searching(false);
+                    ui.set_skull_photos(model(photos.into_iter()));
+                    let msg = format!(
+                        "Показано {shown} фото, ближайших по ракурсу (всего в базе {total} размеченных фото)."
+                    );
+                    ui.set_skull_message(msg.clone().into());
+                    set_status(&ui, msg);
+                });
+            });
+        });
     }
 }
 
@@ -2803,6 +3247,7 @@ fn main() -> anyhow::Result<()> {
     setup_editor(&ui);
     setup_sphere(&ui);
     setup_anatomy(&ui);
+    setup_skull(&ui);
     ui.set_saved_tags(model(load_saved_tags().into_iter().map(Into::into)));
     {
         let w = ui.as_weak();
