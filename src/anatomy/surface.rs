@@ -843,6 +843,98 @@ fn flight_keeps_the_forearm_and_leading_membrane_attached() {
 }
 
 #[test]
+fn muscle_sections_stay_in_order_across_moving_joints() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
+    for mut rig in load_rigs(&dir).into_iter().filter(|r| r.id != "demo") {
+        rig.patagium = false;
+        rig.muscles.retain(|m| {
+            m.sections.last().is_some_and(|(end, ..)| {
+                (m.bone == "skull" && end.starts_with("jaw"))
+                    || (m.bone.starts_with('L')
+                        && (end.starts_with("humerus.") || end.starts_with("femur.")))
+            })
+        });
+        if matches!(rig.id.as_str(), "horse" | "dog") {
+            for limb in ["humerus.FL", "humerus.FR", "femur.HL", "femur.HR"] {
+                assert!(rig
+                    .muscles
+                    .iter()
+                    .any(|m| m.sections.last().unwrap().0 == limb));
+            }
+        }
+        for side in [-1., 1.] {
+            let jaw = match (rig.id.as_str(), side > 0.) {
+                ("snake", true) => "jaw.L",
+                ("snake", false) => "jaw.R",
+                _ => "jaw",
+            };
+            assert!(
+                rig.muscles.iter().any(|m| {
+                    m.bone == "skull"
+                        && m.sections.len() >= 5
+                        && m.sections[0].1[0] * side > 0.
+                        && m.sections.last().unwrap().0 == jaw
+                }),
+                "{}",
+                rig.id
+            );
+        }
+        for (i, clip) in rig.animations.iter().enumerate() {
+            for step in 0..32 {
+                let pose = rig.sample_animation(i, clip.duration * step as f32 / 32.);
+                let (tris, split) = build_mesh(&rig, &world_transforms(&rig, &pose));
+                // Противоположные вершины дают центр кольца. При складке один
+                // из продольных краёв идёт против направления между центрами.
+                let (strips, remainder) = tris[split..].as_chunks::<32>();
+                assert!(remainder.is_empty() && !strips.is_empty());
+                for strip in strips {
+                    let edge = |j: usize| strip[j].p[1].sub(strip[j].p[0]);
+                    let along = edge(0).add(edge(16));
+                    assert!(
+                        (0..32).step_by(2).all(|j| edge(j).dot(along) > 0.),
+                        "{} {} {step} {}",
+                        rig.id,
+                        clip.id,
+                        rig.bones[strip[0].bone].id
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cheek_muscles_cover_the_jaw_in_both_profiles() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
+    for rig in load_rigs(&dir).iter().filter(|r| r.id != "demo") {
+        let pose = rig.sample_animation(0, rig.animations[0].duration * 0.5);
+        for yaw in [-90., 90.] {
+            let camera = Camera {
+                yaw,
+                pitch: 0.,
+                zoom: 1.,
+            };
+            let frame = render(rig, &pose, camera, Layer::Muscles, None, 620);
+            let bare = render(rig, &pose, camera, Layer::Skeleton, None, 620);
+            let jaw = bare
+                .owners
+                .iter()
+                .zip(frame.image.pixels())
+                .filter(|&(&bone, _)| bone != usize::MAX && rig.bones[bone].id.starts_with("jaw"));
+            let total = jaw.clone().count();
+            let covered = jaw.filter(|(_, p)| p[0] > p[1].saturating_mul(2)).count();
+            // У змеи передняя часть обеих ветвей с зубами остаётся открытой.
+            let visible = if rig.id == "snake" {
+                5 * covered >= total && 2 * covered < total
+            } else {
+                3 * covered >= 2 * total
+            };
+            assert!(total > 0 && visible, "{} {yaw} {covered}/{total}", rig.id);
+        }
+    }
+}
+
+#[test]
 fn head_parts_and_muscle_attachments_follow_the_rig() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
     let rigs = load_rigs(&dir);
