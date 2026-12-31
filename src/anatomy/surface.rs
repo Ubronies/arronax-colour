@@ -547,13 +547,41 @@ pub(super) fn build_mesh(rig: &Rig, world: &[Xf]) -> (Vec<Tri>, usize) {
 fn wing_membrane(tris: &mut Vec<Tri>, rig: &Rig, world: &[Xf], side: &str) -> Option<()> {
     let wrist = rig.bone_index(&format!("radius.{side}"))?;
     let elbow = world[wrist].p;
-    let shoulder = world[rig.bone_index(&format!("wing.{side}"))?].p;
+    let arm = rig.bone_index(&format!("wing.{side}"))?;
+    let shoulder = world[arm].p;
     let mut previous = [
         xf_point(world[wrist], Vec3(0., rig.bones[wrist].length, 0.)),
         elbow,
         shoulder,
         world[rig.bone_index("spine2")?].p,
     ];
+    // Передняя перепонка замыкает просвет между плечом и предплечьем.
+    // При сгибании локтя свободный край втягивается вместе с ним.
+    let hand = previous[0];
+    let span = hand.sub(shoulder);
+    let bend = elbow.sub(shoulder.add(hand).mul(0.5));
+    let normal = span
+        .cross(bend)
+        .norm()
+        .mul(if side == "L" { 1. } else { -1. });
+    let edge = |t: f32| {
+        shoulder
+            .add(span.mul(t))
+            .add(bend.mul(0.56 * t * (1. - t)))
+            .add(normal.mul(0.18 * bend.len() * t * (1. - t)))
+    };
+    for j in 0..10 {
+        let a = edge(j as f32 / 10.);
+        let b = edge((j + 1) as f32 / 10.);
+        let n = b.sub(a).cross(elbow.sub(a)).norm();
+        tris.push(Tri {
+            p: [elbow, a, b],
+            n: [n; 3],
+            c: [0.59, 0.26, 0.19],
+            bone: if j < 5 { arm } else { wrist },
+            fibers: None,
+        });
+    }
     for finger in (2..=5).rev() {
         let mut ray = previous;
         let mut owners = [wrist; 3];
@@ -612,6 +640,94 @@ fn wing_membrane(tris: &mut Vec<Tri>, rig: &Rig, world: &[Xf], side: &str) -> Op
         previous = ray;
     }
     Some(())
+}
+
+#[test]
+fn weight_bearing_surfaces_clear_the_ground() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
+    let rigs = load_rigs(&dir);
+    for (id, part) in [("horse", "hoof"), ("dog", "toe3")] {
+        let rig = rigs.iter().find(|r| r.id == id).unwrap();
+        let feet =
+            ["FL", "FR", "HL", "HR"].map(|leg| rig.bone_index(&format!("{part}.{leg}")).unwrap());
+        for name in ["walk", "trot"] {
+            let i = rig.animations.iter().position(|a| a.id == name).unwrap();
+            let mut ranges = [[f32::INFINITY, f32::NEG_INFINITY]; 4];
+            for step in 0..16 {
+                let pose = rig.sample_animation(i, rig.animations[i].duration * step as f32 / 16.);
+                let (tris, split) = build_mesh(rig, &world_transforms(rig, &pose));
+                let layer = if id == "dog" {
+                    &tris[split..]
+                } else {
+                    &tris[..split]
+                };
+                for (foot, range) in feet.into_iter().zip(&mut ranges) {
+                    let floor = layer
+                        .iter()
+                        .filter(|t| t.bone == foot)
+                        .flat_map(|t| t.p)
+                        .map(|p| p.1)
+                        .fold(f32::INFINITY, f32::min);
+                    assert!(
+                        floor.is_finite() && floor >= -0.001,
+                        "{id} {name} {foot} {step}: {floor}"
+                    );
+                    *range = [range[0].min(floor), range[1].max(floor)];
+                }
+            }
+            for [low, high] in ranges {
+                assert!(
+                    low < 0.008 && high - low > 0.02,
+                    "{id} {name} {low}..{high}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn flight_keeps_the_forearm_and_leading_membrane_attached() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
+    let rigs = load_rigs(&dir);
+    for id in ["dragon", "wyvern"] {
+        let rig = rigs.iter().find(|r| r.id == id).unwrap();
+        assert!(rig.patagium);
+        let clip = rig
+            .animations
+            .iter()
+            .position(|a| a.id == "flight")
+            .unwrap();
+        for step in 0..16 {
+            let phase = step as f32 / 16.;
+            let pose = rig.sample_animation(clip, rig.animations[clip].duration * phase);
+            let world = world_transforms(rig, &pose);
+            for side in ["L", "R"] {
+                let index = |id: &str| rig.bone_index(&format!("{id}.{side}")).unwrap();
+                let tip = |i: usize| xf_point(world[i], Vec3(0., rig.bones[i].length, 0.));
+                let wrist = tip(index("radius"));
+                assert!(tip(index("ulna")).sub(wrist).len() < 1e-4);
+                let mut previous = None::<Vec3>;
+                for finger in 2..=5 {
+                    let ray = tip(index(&format!("digit{finger}_2"))).sub(wrist);
+                    if let Some(other) = previous {
+                        assert!(other.cross(ray).len() > 0.1);
+                    }
+                    previous = Some(ray);
+                }
+                let mut membrane = Vec::new();
+                wing_membrane(&mut membrane, rig, &world, side).unwrap();
+                let elbow = world[index("radius")].p;
+                let shoulder = world[index("wing")].p;
+                let mut last = shoulder;
+                for face in membrane.iter().take_while(|t| t.p[0] == elbow) {
+                    assert!(face.p[1].sub(last).len() < 1e-5);
+                    assert!(face.p[1].sub(elbow).cross(face.p[2].sub(elbow)).len() > 1e-5);
+                    last = face.p[2];
+                }
+                assert!(last.sub(wrist).len() < 1e-5);
+            }
+        }
+    }
 }
 
 #[test]

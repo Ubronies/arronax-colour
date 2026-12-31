@@ -800,7 +800,9 @@ mod tests {
             }
             for (i, clip) in rig.animations.iter().enumerate() {
                 assert!(clip.r#loop && clip.duration > 0. && !clip.tracks.is_empty());
+                let mut animated = std::collections::HashSet::new();
                 for track in &clip.tracks {
+                    assert!(animated.insert(&track.bone), "{} {}", clip.id, track.bone);
                     let frames = &track.frames;
                     assert!(ids.contains(&track.bone) && frames.len() >= 3);
                     assert!(frames.windows(2).all(|pair| pair[0][0] < pair[1][0]));
