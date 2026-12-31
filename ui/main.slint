@@ -664,6 +664,9 @@ export component AppWindow inherits Window {
     in property <[string]> anatomy-animations;
     in-out property <int> anatomy-animation: 0;
     in property <bool> anatomy-playing;
+    in property <float> anatomy-time;
+    in property <float> anatomy-duration;
+    in property <string> anatomy-time-label;
     in property <[string]> anatomy-bones;
     in-out property <int> anatomy-bone: 0;
     in property <float> anatomy-rx;
@@ -680,6 +683,8 @@ export component AppWindow inherits Window {
     callback anatomy-set-layer(int);
     callback anatomy-select-animation(int);
     callback anatomy-toggle-play();
+    callback anatomy-set-time(float);
+    callback anatomy-step-frame(int);
     callback anatomy-step-bone(int);
     callback anatomy-set-rotation(float, float, float);
     callback anatomy-reset-pose();
@@ -1965,11 +1970,32 @@ export component AppWindow inherits Window {
                                 checkable: true; selected: root.anatomy-animation == i;
                                 clicked => { root.anatomy-select-animation(i); }
                             }
-                            if root.anatomy-animations.length > 0 : Action {
-                                label: root.anatomy-playing ? "Остановить" : "Воспроизвести";
-                                size: 34px; width: 314px; primary: true;
-                                checkable: true; selected: root.anatomy-playing;
-                                clicked => { root.anatomy-toggle-play(); }
+                            if root.anatomy-animations.length > 0 : Hint {
+                                text: root.anatomy-time-label;
+                                horizontal-alignment: center;
+                            }
+                            if root.anatomy-animations.length > 0 : Slider {
+                                accessible-label: "Время клипа";
+                                minimum: 0;
+                                maximum: max(0.01, root.anatomy-duration);
+                                step: 0.01;
+                                value: root.anatomy-time;
+                                changed(v) => {
+                                    if abs(v - root.anatomy-time) > 0.005 {
+                                        root.anatomy-set-time(v);
+                                    }
+                                }
+                            }
+                            if root.anatomy-animations.length > 0 : HorizontalLayout {
+                                height: 34px; spacing: 5px;
+                                Action { label: "Кадр −"; size: 34px; width: 101px; clicked => { root.anatomy-step-frame(-1); } }
+                                Action {
+                                    label: root.anatomy-playing ? "Пауза" : "Воспроизвести";
+                                    size: 34px; width: 101px; primary: true;
+                                    checkable: true; selected: root.anatomy-playing;
+                                    clicked => { root.anatomy-toggle-play(); }
+                                }
+                                Action { label: "Кадр +"; size: 34px; width: 101px; clicked => { root.anatomy-step-frame(1); } }
                             }
                             HorizontalLayout {
                                 height: 32px; spacing: 6px;

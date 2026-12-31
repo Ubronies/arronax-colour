@@ -175,6 +175,8 @@ struct AnatomyRuntime {
     layer: anatomy::Layer,
     camera: anatomy::Camera,
     animation: Option<usize>,
+    /// Текущая позиция на шкале клипа, секунды. Пауза сохраняет её.
+    time: f32,
     manual: anatomy::Pose,
 }
 
@@ -188,14 +190,33 @@ struct AnatomyUiState {
     pitch: f32,
     animations: Vec<String>,
     animation: i32,
+    time: f32,
+    duration: f32,
+    time_label: String,
     layer: i32,
     info: String,
 }
 
-fn anatomy_effective_pose(rt: &AnatomyRuntime, time: f32) -> anatomy::Pose {
+const ANATOMY_FPS: f32 = 24.0;
+
+fn anatomy_clip_time(raw: f32, duration: f32, looping: bool) -> f32 {
+    let duration = duration.max(0.001);
+    if looping {
+        raw.rem_euclid(duration)
+    } else {
+        raw.clamp(0.0, duration)
+    }
+}
+
+fn anatomy_time_label(time: f32, duration: f32) -> String {
+    let frame = (time * ANATOMY_FPS).round() as i32;
+    format!("{time:.2} / {duration:.2} с · кадр {frame}")
+}
+
+fn anatomy_effective_pose(rt: &AnatomyRuntime) -> anatomy::Pose {
     let rig = &rt.rigs[rt.model];
     let mut pose = match rt.animation {
-        Some(index) => rig.sample_animation(index, time),
+        Some(index) => rig.sample_animation(index, rt.time),
         None => anatomy::Pose::for_rig(rig),
     };
     for (i, manual) in rt.manual.rotations.iter().enumerate() {
@@ -208,7 +229,7 @@ fn anatomy_effective_pose(rt: &AnatomyRuntime, time: f32) -> anatomy::Pose {
     pose
 }
 
-fn anatomy_request(rt: &AnatomyRuntime, time: f32) -> Option<AnatomyRequest> {
+fn anatomy_request(rt: &AnatomyRuntime) -> Option<AnatomyRequest> {
     if rt.viewport.contains(&0) {
         return None;
     }
@@ -216,7 +237,7 @@ fn anatomy_request(rt: &AnatomyRuntime, time: f32) -> Option<AnatomyRequest> {
     let selected = (rt.bone < rig.bones.len()).then_some(rt.bone);
     Some(AnatomyRequest {
         viewport: rt.viewport,
-        pose: anatomy_effective_pose(rt, time),
+        pose: anatomy_effective_pose(rt),
         model: rt.model,
         rig,
         camera: rt.camera,
@@ -258,6 +279,15 @@ fn anatomy_ui_state(rt: &AnatomyRuntime) -> AnatomyUiState {
             })
             .unwrap_or_default(),
         animation: rt.animation.map(|i| i as i32).unwrap_or(-1),
+        time: rt.time,
+        duration: rig
+            .and_then(|r| rt.animation.and_then(|i| r.animations.get(i)))
+            .map(|a| a.duration)
+            .unwrap_or(0.0),
+        time_label: rig
+            .and_then(|r| rt.animation.and_then(|i| r.animations.get(i)))
+            .map(|a| anatomy_time_label(rt.time, a.duration))
+            .unwrap_or_default(),
         layer: match rt.layer {
             anatomy::Layer::Skeleton => 0,
             anatomy::Layer::Muscles => 1,
@@ -288,6 +318,9 @@ fn anatomy_apply(ui: &AppWindow, state: AnatomyUiState) {
     ui.set_anatomy_pitch(state.pitch);
     ui.set_anatomy_animations(model(state.animations.into_iter().map(Into::into)));
     ui.set_anatomy_animation(state.animation);
+    ui.set_anatomy_time(state.time);
+    ui.set_anatomy_duration(state.duration);
+    ui.set_anatomy_time_label(state.time_label.into());
     ui.set_anatomy_layer(state.layer);
     ui.set_anatomy_info(state.info.into());
 }
@@ -332,6 +365,7 @@ fn setup_anatomy(ui: &AppWindow) {
         layer: anatomy::Layer::Both,
         camera: first_rig.map(|r| r.camera()).unwrap_or_default(),
         animation: first_rig.and_then(|r| (!r.animations.is_empty()).then_some(0)),
+        time: 0.0,
         rigs,
         manual,
     }));
@@ -393,13 +427,13 @@ fn setup_anatomy(ui: &AppWindow) {
         let (ui_for_sync, rt, request) = (ui.as_weak(), runtime.clone(), request.clone());
         let refresh_request = request.clone();
         let refresh_playing = playing.clone();
-        let refresh = move |time: f32| {
+        let refresh = move || {
             let rt = rt.lock().unwrap();
             let playing_now = refresh_playing.load(Ordering::SeqCst);
             let req = if playing_now {
                 None
             } else {
-                anatomy_request(&rt, time)
+                anatomy_request(&rt)
             };
             let state = anatomy_ui_state(&rt);
             drop(rt);
@@ -416,7 +450,7 @@ fn setup_anatomy(ui: &AppWindow) {
             let rt = runtime.lock().unwrap();
             let state = anatomy_ui_state(&rt);
             anatomy_apply(ui, state);
-            if let Some(req) = anatomy_request(&rt, 0.0) {
+            if let Some(req) = anatomy_request(&rt) {
                 request(req);
             }
         }
@@ -431,7 +465,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     rt.camera.yaw = (rt.camera.yaw - dx * 0.10).rem_euclid(360.0);
                     rt.camera.pitch = (rt.camera.pitch + dy * 0.09).clamp(-85.0, 85.0);
                 }
-                refresh(0.0);
+                refresh();
             });
         }
         {
@@ -443,7 +477,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     rt.camera.yaw = yaw.round().rem_euclid(360.0);
                     rt.camera.pitch = pitch.round().clamp(-85.0, 85.0);
                 }
-                refresh(0.0);
+                refresh();
             });
         }
         {
@@ -454,7 +488,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     let mut rt = rt.lock().unwrap();
                     rt.camera.zoom = (rt.camera.zoom + delta).clamp(0.5, 4.0);
                 }
-                refresh(0.0);
+                refresh();
             });
         }
         {
@@ -465,7 +499,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     let mut rt = rt.lock().unwrap();
                     rt.camera = rt.rigs[rt.model].camera();
                 }
-                refresh(0.0);
+                refresh();
             });
         }
         {
@@ -484,9 +518,10 @@ fn setup_anatomy(ui: &AppWindow) {
                     rt.camera = rt.rigs[rt.model].camera();
                     rt.bone = 0;
                     rt.animation = (!rt.rigs[rt.model].animations.is_empty()).then_some(0);
+                    rt.time = 0.0;
                     rt.manual = anatomy::Pose::for_rig(&rt.rigs[rt.model]);
                 }
-                refresh(0.0);
+                refresh();
                 if let Some(ui) = w.upgrade() {
                     set_status(&ui, "Модель выбрана. Вращайте её мышью, поза — ползунками.");
                 }
@@ -504,7 +539,7 @@ fn setup_anatomy(ui: &AppWindow) {
                         _ => anatomy::Layer::Both,
                     };
                 }
-                refresh(0.0);
+                refresh();
             });
         }
         {
@@ -519,9 +554,12 @@ fn setup_anatomy(ui: &AppWindow) {
                     if index < 0 || index as usize >= rig.animations.len() {
                         return;
                     }
+                    let clip = &rig.animations[index as usize];
+                    let time = anatomy_clip_time(rt.time, clip.duration, clip.r#loop);
                     rt.animation = Some(index as usize);
+                    rt.time = time;
                 }
-                refresh(0.0);
+                refresh();
             });
         }
         {
@@ -535,18 +573,25 @@ fn setup_anatomy(ui: &AppWindow) {
             ui.on_anatomy_toggle_play(move || {
                 if playing.load(Ordering::SeqCst) {
                     stop();
-                    refresh(0.0);
+                    refresh();
                     return;
                 }
-                {
+                let start_time = {
                     let mut rt = rt.lock().unwrap();
                     if rt.animation.is_none() {
                         if rt.rigs[rt.model].animations.is_empty() {
                             return;
                         }
                         rt.animation = Some(0);
+                        rt.time = 0.0;
                     }
-                }
+                    let index = rt.animation.unwrap();
+                    let clip = &rt.rigs[rt.model].animations[index];
+                    if !clip.r#loop && rt.time >= clip.duration - 0.001 {
+                        rt.time = 0.0;
+                    }
+                    rt.time
+                };
                 let rt = rt.clone();
                 playing.store(true, Ordering::SeqCst);
                 let generation = play_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -556,22 +601,82 @@ fn setup_anatomy(ui: &AppWindow) {
                 let request = request.clone();
                 let playing = playing.clone();
                 let play_gen = play_gen.clone();
+                let weak_ui = w.clone();
                 std::thread::spawn(move || {
                     let start = Instant::now();
                     while playing.load(Ordering::SeqCst)
                         && play_gen.load(Ordering::SeqCst) == generation
                     {
-                        let state = rt.lock().unwrap();
+                        let mut state = rt.lock().unwrap();
                         if play_gen.load(Ordering::SeqCst) != generation {
                             break;
                         }
-                        if let Some(req) = anatomy_request(&state, start.elapsed().as_secs_f32()) {
+                        let Some(index) = state.animation else {
+                            break;
+                        };
+                        let Some(clip) = state.rigs[state.model].animations.get(index) else {
+                            break;
+                        };
+                        let duration = clip.duration.max(0.001);
+                        let looping = clip.r#loop;
+                        let raw = start_time + start.elapsed().as_secs_f32();
+                        let t = anatomy_clip_time(raw, duration, looping);
+                        let finished = !looping && raw >= duration;
+                        state.time = t;
+                        if let Some(req) = anatomy_request(&state) {
                             request(req);
                         }
                         drop(state);
+                        let _ = weak_ui.upgrade_in_event_loop(move |ui| {
+                            ui.set_anatomy_time(t);
+                            ui.set_anatomy_duration(duration);
+                            ui.set_anatomy_time_label(anatomy_time_label(t, duration).into());
+                            if finished {
+                                ui.set_anatomy_playing(false);
+                            }
+                        });
+                        if finished {
+                            playing.store(false, Ordering::SeqCst);
+                            break;
+                        }
                         std::thread::sleep(Duration::from_millis(33));
                     }
                 });
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            let stop = stop_playback.clone();
+            ui.on_anatomy_set_time(move |time| {
+                stop();
+                {
+                    let mut rt = rt.lock().unwrap();
+                    if let Some(index) = rt.animation {
+                        if let Some(clip) = rt.rigs[rt.model].animations.get(index) {
+                            rt.time = anatomy_clip_time(time, clip.duration, clip.r#loop);
+                        }
+                    }
+                }
+                refresh();
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
+            let stop = stop_playback.clone();
+            ui.on_anatomy_step_frame(move |delta| {
+                stop();
+                {
+                    let mut rt = rt.lock().unwrap();
+                    if let Some(index) = rt.animation {
+                        if let Some(clip) = rt.rigs[rt.model].animations.get(index) {
+                            let step = delta as f32 / ANATOMY_FPS;
+                            rt.time = anatomy_clip_time(rt.time + step, clip.duration, clip.r#loop);
+                        }
+                    }
+                }
+                refresh();
             });
         }
         {
@@ -587,7 +692,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     let next = (rt.bone as i32 + delta).rem_euclid(count as i32) as usize;
                     rt.bone = next;
                 }
-                refresh(0.0);
+                refresh();
             });
         }
         {
@@ -602,7 +707,7 @@ fn setup_anatomy(ui: &AppWindow) {
                         *slot = rotation;
                     }
                 }
-                refresh(0.0);
+                refresh();
             });
         }
         {
@@ -614,7 +719,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     let mut rt = rt.lock().unwrap();
                     rt.manual = anatomy::Pose::for_rig(&rt.rigs[rt.model]);
                 }
-                refresh(0.0);
+                refresh();
                 if let Some(ui) = w.upgrade() {
                     set_status(&ui, "Поза сброшена");
                 }
@@ -632,7 +737,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     }
                     rt.viewport = viewport;
                 }
-                refresh(0.);
+                refresh();
             });
         }
         {
@@ -655,7 +760,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     picked
                 };
                 if picked.is_some() {
-                    refresh(0.0);
+                    refresh();
                     if let Some(ui) = w.upgrade() {
                         let name = {
                             let rt = rt.lock().unwrap();
@@ -4638,6 +4743,15 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anatomy_clip_time_wraps_loops_and_clamps_ends() {
+        assert!((anatomy_clip_time(2.25, 2.0, true) - 0.25).abs() < 1e-5);
+        assert!((anatomy_clip_time(-0.25, 2.0, true) - 1.75).abs() < 1e-5);
+        assert_eq!(anatomy_clip_time(3.0, 2.0, false), 2.0);
+        assert_eq!(anatomy_clip_time(-1.0, 2.0, false), 0.0);
+        assert_eq!(anatomy_time_label(0.5, 2.0), "0.50 / 2.00 с · кадр 12");
+    }
 
     #[test]
     fn pipette_picks_opaque_pixel_and_skips_transparent() {
