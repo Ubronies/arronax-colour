@@ -4,7 +4,7 @@
 
 #define MyAppName "Arronax Colour"
 #define MyAppExe "arronax-colour.exe"
-#define MyAppVersion "0.22.0"
+#define MyAppVersion "0.23.0"
 #define MyAppPublisher "Rusty Inc"
 #define MyAppGroup "Rusty Inc"
 
