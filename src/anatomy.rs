@@ -107,7 +107,7 @@ pub struct Animation {
     #[serde(default)]
     translation: Vec<[f32; 4]>,
     #[serde(skip)]
-    landmarks: std::sync::OnceLock<Vec<Vec3>>,
+    frame: std::sync::OnceLock<Vec<Vec3>>,
     #[serde(default)]
     smooth: bool,
 }
@@ -415,15 +415,26 @@ fn camera_basis(camera: Camera) -> (Vec3, Vec3, Vec3) {
 }
 
 impl View {
-    fn from_bounds(mut min: [f32; 2], mut max: [f32; 2], camera: Camera, size: u32) -> Self {
+    /// Рамка по всем вершинам всех поверхностей: заметный запас со всех сторон,
+    /// поэтому крылья, рога, перепонки и хвост не обрезаются при повороте.
+    fn fit<'a>(points: impl Iterator<Item = &'a Vec3>, camera: Camera, size: u32) -> Self {
         let (right, up, forward) = camera_basis(camera);
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for p in points {
+            for (i, v) in [p.dot(right), -p.dot(up)].into_iter().enumerate() {
+                min[i] = min[i].min(v);
+                max[i] = max[i].max(v);
+            }
+        }
         if !min[0].is_finite() {
             min = [-1.0; 2];
             max = [1.0; 2];
         }
         let span = (max[0] - min[0]).max(max[1] - min[1]).max(0.1);
         let half = size as f32 * 0.5;
-        let scale = 1.77 * half * camera.zoom.clamp(0.35, 3.) / span;
+        // 0.84 от половины кадра: около 16% запаса по краям.
+        let scale = 1.68 * half * camera.zoom.clamp(0.5, 4.0) / span;
         let offset = Vec3(
             half - (max[0] + min[0]) * 0.5 * scale,
             half - (max[1] + min[1]) * 0.5 * scale,
@@ -438,49 +449,26 @@ impl View {
         }
     }
 
-    /// Строит кадр по реальным треугольникам (включая череп, рёбра, мышцы и поверхности),
-    /// чтобы детали не обрезались при повороте камеры.
-    fn fit<'a>(points: impl Iterator<Item = &'a Vec3>, camera: Camera, size: u32) -> Self {
-        let (right, up, _) = camera_basis(camera);
-        let mut min = [f32::INFINITY; 2];
-        let mut max = [f32::NEG_INFINITY; 2];
-        for p in points {
-            for (i, v) in [p.dot(right), -p.dot(up)].into_iter().enumerate() {
-                min[i] = min[i].min(v);
-                max[i] = max[i].max(v);
-            }
-        }
-        Self::from_bounds(min, max, camera, size)
-    }
-
-    // Общая рамка цикла сохраняет перенос веса и не пульсирует при взмахах.
-    // Кэшируем мировые координаты, чтобы поворот камеры не требовал пересчёта поз.
+    // Кэш всех вершин за 12 фаз клипа: рамка не «дышит» во время анимации
+    // и пересчитывается под текущий ракурс без пересчёта поз.
     fn for_pose(rig: &Rig, pose: &Pose, tris: &[Tri], camera: Camera, size: u32) -> Self {
         if let Some((index, clip)) = pose
             .clip
             .and_then(|i| rig.animations.get(i).map(|c| (i, c)))
         {
-            let landmarks = clip.landmarks.get_or_init(|| {
-                let mut points = Vec::with_capacity(rig.bones.len() * 32);
-                for step in 0..16 {
-                    let sample = rig.sample_animation(index, clip.duration * step as f32 / 16.);
+            let points = clip.frame.get_or_init(|| {
+                let mut points = Vec::new();
+                for step in 0..12 {
+                    let sample = rig.sample_animation(index, clip.duration * step as f32 / 12.);
                     let world = world_transforms(rig, &sample);
-                    for (xf, b) in world.into_iter().zip(&rig.bones) {
-                        points.extend([xf.p, xf_point(xf, Vec3(0., b.length, 0.))]);
+                    let (mesh, _) = build_mesh(rig, &world);
+                    for p in mesh.iter().flat_map(|t| t.p) {
+                        points.push(p);
                     }
                 }
                 points
             });
-            let view = Self::fit(landmarks.iter(), camera, size);
-            // При ручной позе даём выйти за рамку только по явному увеличению.
-            let half = size as f32 * 0.5;
-            let limit = half * camera.zoom.clamp(0.35, 3.);
-            if tris.iter().flat_map(|t| t.p.iter()).all(|&p| {
-                let q = view.project(p);
-                (q.0 - half).abs().max((q.1 - half).abs()) < limit
-            }) {
-                return view;
-            }
+            return Self::fit(points.iter(), camera, size);
         }
         Self::fit(tris.iter().flat_map(|t| t.p.iter()), camera, size)
     }
@@ -945,6 +933,81 @@ mod tests {
     }
 
     #[test]
+    fn fantasy_skulls_and_full_body_stay_inside_frame_at_all_angles() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
+        let rigs = load_rigs(&dir);
+        for id in ["dragon", "wyvern"] {
+            let rig = rigs.iter().find(|r| r.id == id).unwrap();
+            let head = rig.head_mesh.as_ref().unwrap();
+            assert!(
+                head.colors.iter().any(|c| *c == [0.11, 0.08, 0.065]),
+                "{id}: нет тёмных глазниц/ноздрей"
+            );
+            let pose = Pose::default();
+            for yaw in (0..360).step_by(45) {
+                for pitch in [-25.0, 15.0] {
+                    let camera = Camera {
+                        yaw: yaw as f32,
+                        pitch,
+                        zoom: 1.0,
+                    };
+                    for layer in [Layer::Skeleton, Layer::Muscles, Layer::Both] {
+                        let img = render(rig, &pose, camera, layer, None, 320).image;
+                        for x in 0..320 {
+                            for y in [0, 319] {
+                                assert_eq!(
+                                    img.get_pixel(x, y).0,
+                                    [24, 26, 31, 255],
+                                    "{id} yaw={yaw} pitch={pitch} {layer:?}: обрезано сверху/снизу"
+                                );
+                            }
+                        }
+                        for y in 0..320 {
+                            for x in [0, 319] {
+                                assert_eq!(
+                                    img.get_pixel(x, y).0,
+                                    [24, 26, 31, 255],
+                                    "{id} yaw={yaw} pitch={pitch} {layer:?}: обрезано слева/справа"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for (i, clip) in rig.animations.iter().enumerate() {
+                for step in 0..4 {
+                    let sample = rig.sample_animation(i, clip.duration * step as f32 / 4.0);
+                    let img = render(rig, &sample, rig.camera(), Layer::Both, None, 320).image;
+                    for x in 0..320 {
+                        assert_eq!(
+                            img.get_pixel(x, 0).0,
+                            [24, 26, 31, 255],
+                            "{id} клип {i} шаг {step}"
+                        );
+                        assert_eq!(
+                            img.get_pixel(x, 319).0,
+                            [24, 26, 31, 255],
+                            "{id} клип {i} шаг {step}"
+                        );
+                    }
+                    for y in 0..320 {
+                        assert_eq!(
+                            img.get_pixel(0, y).0,
+                            [24, 26, 31, 255],
+                            "{id} клип {i} шаг {step}"
+                        );
+                        assert_eq!(
+                            img.get_pixel(319, y).0,
+                            [24, 26, 31, 255],
+                            "{id} клип {i} шаг {step}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn loaded_skull_is_pickable_in_both_layers_and_survives_png_export() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
         let rigs = load_rigs(&dir);
@@ -1037,6 +1100,20 @@ fn anatomy_snapshot() {
             image::imageops::replace(&mut canvas, &img, j as i64 * 620, 0);
         }
         canvas.save(output.join(format!("{}.png", rig.id))).unwrap();
+        if matches!(rig.id.as_str(), "dragon" | "wyvern") {
+            let pose = Pose::default();
+            let world = world_transforms(rig, &pose);
+            let (tris, _) = build_mesh(rig, &world);
+            let view = View::for_pose(rig, &pose, &tris, rig.camera(), 1024);
+            let skull = rig.bone_index("skull").unwrap();
+            let p = view.project(world[skull].p.add(Vec3(0., 0.5, 0.)));
+            let big = render(rig, &pose, rig.camera(), Layer::Skeleton, None, 1024).image;
+            let x0 = (p.0 as i32 - 220).clamp(0, 1024 - 440) as u32;
+            let y0 = (p.1 as i32 - 160).clamp(0, 1024 - 320) as u32;
+            let crop = image::imageops::crop_imm(&big, x0, y0, 440, 320).to_image();
+            crop.save(output.join(format!("{}-head.png", rig.id)))
+                .unwrap();
+        }
         if std::env::var("CLIPS").is_ok() {
             let mut sheet = image::RgbaImage::new(1280, 320 * rig.animations.len() as u32);
             for (i, clip) in rig.animations.iter().enumerate() {

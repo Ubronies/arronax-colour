@@ -35,55 +35,73 @@ pub(super) struct HeadMesh {
     vertices: Vec<(usize, Vec3)>,
     normals: Vec<Vec3>,
     faces: Vec<[usize; 3]>,
+    /// Цвет каждой грани: кость, тёмные глазницы/ноздри у дракона и виверны.
+    pub(super) colors: Vec<[f32; 3]>,
 }
 
 impl Head {
     pub(super) fn bind(&self, rig: &Rig, models: &Path) -> anyhow::Result<HeadMesh> {
-        // Области привязки относятся к конкретным OBJ из поставки x6ud.
-        let count = match self.model.as_str() {
-            "horse" => 8227,
-            "wolf" => 5821,
-            "python" => 10184,
-            "alligator" => 4809,
-            _ => anyhow::bail!("неизвестная модель черепа"),
-        };
-        let (points, faces) =
-            crate::skull::load_obj(&models.join(format!("{}-skull.obj", self.model)))?
-                .into_geometry();
-        anyhow::ensure!(points.len() == count, "другая версия OBJ");
         let index = |id: &str| {
             rig.bone_index(id)
                 .ok_or_else(|| anyhow::anyhow!("нет кости {id}"))
         };
         let skull = index("skull")?;
-        let mut owners = vec![skull; count];
-        match self.model.as_str() {
-            "horse" => owners[5789..].fill(index("jaw")?),
-            "wolf" => owners[..1807].fill(index("jaw")?),
-            "alligator" => owners[3382..].fill(index("jaw")?),
-            _ => {
-                // У питона вершины двух ветвей нижней челюсти перемешаны.
-                let mut adjacent = vec![Vec::new(); count];
-                for &[a, b, c] in &faces {
-                    adjacent[a].push(b);
-                    adjacent[b].push(c);
-                    adjacent[c].push(a);
-                }
-                for (seed, bone) in [(486, "jaw.L"), (81, "jaw.R")] {
-                    let owner = index(bone)?;
-                    let mut stack = vec![seed];
-                    while let Some(i) = stack.pop() {
-                        if owners[i] == skull {
-                            owners[i] = owner;
-                            stack.extend_from_slice(&adjacent[i]);
+        type HeadParts = (Vec<[f32; 3]>, Vec<[usize; 3]>, Vec<[f32; 3]>, Vec<usize>);
+        let (points, faces, colors, owners): HeadParts =
+            if matches!(self.model.as_str(), "dragon" | "wyvern") {
+                let built = build_fantasy_head(&self.model);
+                let owners = built
+                    .jaw
+                    .iter()
+                    .map(|&jaw| if jaw { index("jaw") } else { Ok(skull) })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let points = built.points.into_iter().map(|p| [p.0, p.1, p.2]).collect();
+                (points, built.faces, built.colors, owners)
+            } else {
+                // Области привязки относятся к конкретным OBJ из поставки x6ud.
+                let count = match self.model.as_str() {
+                    "horse" => 8227,
+                    "wolf" => 5821,
+                    "python" => 10184,
+                    "alligator" => 4809,
+                    _ => anyhow::bail!("неизвестная модель черепа"),
+                };
+                let (points, faces) =
+                    crate::skull::load_obj(&models.join(format!("{}-skull.obj", self.model)))?
+                        .into_geometry();
+                anyhow::ensure!(points.len() == count, "другая версия OBJ");
+                let mut owners = vec![skull; count];
+                match self.model.as_str() {
+                    "horse" => owners[5789..].fill(index("jaw")?),
+                    "wolf" => owners[..1807].fill(index("jaw")?),
+                    "alligator" => owners[3382..].fill(index("jaw")?),
+                    _ => {
+                        // У питона вершины двух ветвей нижней челюсти перемешаны.
+                        let mut adjacent = vec![Vec::new(); count];
+                        for &[a, b, c] in &faces {
+                            adjacent[a].push(b);
+                            adjacent[b].push(c);
+                            adjacent[c].push(a);
+                        }
+                        for (seed, bone) in [(486, "jaw.L"), (81, "jaw.R")] {
+                            let owner = index(bone)?;
+                            let mut stack = vec![seed];
+                            while let Some(i) = stack.pop() {
+                                if owners[i] == skull {
+                                    owners[i] = owner;
+                                    stack.extend_from_slice(&adjacent[i]);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
+                let colors = vec![IVORY; faces.len()];
+                (points, faces, colors, owners)
+            };
         let rest = world_transforms(rig, &Pose::default());
         let basis = xf_mul(rest[skull], rot_x(self.tilt - 90.), self.center.into());
         let [w, h, l] = self.scale;
+        let count = points.len();
         let vertices: Vec<_> = points
             .into_iter()
             .zip(owners)
@@ -94,7 +112,6 @@ impl Head {
             .collect();
         let mut normals = vec![Vec3::default(); count];
         for &[a, b, c] in &faces {
-            // Каждая грань комплектных OBJ целиком принадлежит одной кости.
             let p = vertices[a].1;
             let n = vertices[b].1.sub(p).cross(vertices[c].1.sub(p));
             for i in [a, b, c] {
@@ -106,8 +123,472 @@ impl Head {
             vertices,
             normals,
             faces,
+            colors,
         })
     }
+}
+
+const SOCKET: [f32; 3] = [0.11, 0.08, 0.065];
+const TOOTH: [f32; 3] = [0.99, 0.94, 0.82];
+
+struct FantasyHead {
+    points: Vec<Vec3>,
+    jaw: Vec<bool>,
+    faces: Vec<[usize; 3]>,
+    colors: Vec<[f32; 3]>,
+}
+
+impl FantasyHead {
+    fn add_grid(&mut self, rings: &[Vec<Vec3>], color: [f32; 3], jaw: bool) {
+        let Some(sides) = rings.first().map(Vec::len) else {
+            return;
+        };
+        let base = self.points.len();
+        for ring in rings {
+            for &p in ring {
+                self.points.push(p);
+                self.jaw.push(jaw);
+            }
+        }
+        for r in 0..rings.len().saturating_sub(1) {
+            for j in 0..sides {
+                let k = (j + 1) % sides;
+                let a = base + r * sides + j;
+                let b = base + r * sides + k;
+                let c = base + (r + 1) * sides + j;
+                let d = base + (r + 1) * sides + k;
+                if rings[r][j].sub(rings[r][k]).len() > 1e-7
+                    || rings[r + 1][j].sub(rings[r + 1][k]).len() > 1e-7
+                {
+                    self.faces.push([a, c, b]);
+                    self.colors.push(color);
+                    self.faces.push([b, c, d]);
+                    self.colors.push(color);
+                }
+            }
+        }
+    }
+
+    fn ellipsoid(
+        &mut self,
+        center: Vec3,
+        radii: Vec3,
+        nu: usize,
+        nv: usize,
+        color: [f32; 3],
+        jaw: bool,
+    ) {
+        let mut rings = Vec::with_capacity(nv + 1);
+        for v in 0..=nv {
+            let lat = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * v as f32 / nv as f32;
+            let (sl, cl) = lat.sin_cos();
+            let mut ring = Vec::with_capacity(nu);
+            for u in 0..nu {
+                let lon = std::f32::consts::TAU * u as f32 / nu as f32;
+                let (so, co) = lon.sin_cos();
+                ring.push(center.add(Vec3(radii.0 * cl * co, radii.1 * sl, radii.2 * cl * so)));
+            }
+            rings.push(ring);
+        }
+        self.add_grid(&rings, color, jaw);
+    }
+
+    fn loft_z(
+        &mut self,
+        sections: &[(f32, f32, f32, f32)],
+        sides: usize,
+        color: [f32; 3],
+        jaw: bool,
+    ) {
+        let rings: Vec<Vec<Vec3>> = sections
+            .iter()
+            .map(|&(z, cy, rx, ry)| {
+                (0..sides)
+                    .map(|j| {
+                        let a = std::f32::consts::TAU * j as f32 / sides as f32;
+                        let (s, c) = a.sin_cos();
+                        Vec3(rx * c, cy + ry * s, z)
+                    })
+                    .collect()
+            })
+            .collect();
+        self.add_grid(&rings, color, jaw);
+    }
+
+    fn basis_for(axis: Vec3) -> (Vec3, Vec3) {
+        let reference = if axis.1.abs() > 0.92 {
+            Vec3(1., 0., 0.)
+        } else {
+            Vec3(0., 1., 0.)
+        };
+        let u = axis.cross(reference).norm();
+        let v = axis.cross(u).norm();
+        (u, v)
+    }
+
+    fn cone(
+        &mut self,
+        base: Vec3,
+        tip: Vec3,
+        radius: f32,
+        sides: usize,
+        color: [f32; 3],
+        jaw: bool,
+    ) {
+        let axis = tip.sub(base);
+        let (u, v) = Self::basis_for(axis.norm());
+        let mut rings = Vec::with_capacity(6);
+        for step in 0..=5 {
+            let t = step as f32 / 5.;
+            let c = base.add(axis.mul(t));
+            let r = radius * (1. - t).max(0.02);
+            let mut ring = Vec::with_capacity(sides);
+            for j in 0..sides {
+                let a = std::f32::consts::TAU * j as f32 / sides as f32;
+                let (s, co) = a.sin_cos();
+                ring.push(c.add(u.mul(co * r)).add(v.mul(s * r)));
+            }
+            rings.push(ring);
+        }
+        self.add_grid(&rings, color, jaw);
+    }
+
+    fn tube(&mut self, path: &[Vec3], radii: &[f32], sides: usize, color: [f32; 3], jaw: bool) {
+        let mut rings = Vec::with_capacity(path.len());
+        for (i, &p) in path.iter().enumerate() {
+            let prev = path[i.saturating_sub(1)];
+            let next = path[(i + 1).min(path.len() - 1)];
+            let axis = next.sub(prev).norm();
+            let (u, v) = Self::basis_for(axis);
+            let r = radii[i.min(radii.len() - 1)];
+            let mut ring = Vec::with_capacity(sides);
+            for j in 0..sides {
+                let a = std::f32::consts::TAU * j as f32 / sides as f32;
+                let (s, c) = a.sin_cos();
+                ring.push(p.add(u.mul(c * r)).add(v.mul(s * r)));
+            }
+            rings.push(ring);
+        }
+        self.add_grid(&rings, color, jaw);
+    }
+
+    fn torus_side(
+        &mut self,
+        center: Vec3,
+        ry: f32,
+        rz: f32,
+        tube: f32,
+        color: [f32; 3],
+        jaw: bool,
+    ) {
+        let (major, minor) = (22, 8);
+        let mut rings = Vec::with_capacity(major);
+        for i in 0..major {
+            let a = std::f32::consts::TAU * i as f32 / major as f32;
+            let (s, c) = a.sin_cos();
+            let p = Vec3(center.0, center.1 + ry * s, center.2 + rz * c);
+            let radial = Vec3(0., s, c);
+            let mut ring = Vec::with_capacity(minor);
+            for j in 0..minor {
+                let b = std::f32::consts::TAU * j as f32 / minor as f32;
+                let (sb, cb) = b.sin_cos();
+                ring.push(p.add(radial.mul(cb * tube)).add(Vec3(sb * tube, 0., 0.)));
+            }
+            rings.push(ring);
+        }
+        // Замыкаем кольцо по большому кругу.
+        rings.push(rings[0].clone());
+        self.add_grid(&rings, color, jaw);
+    }
+}
+
+fn snout_at(sections: &[(f32, f32, f32, f32)], z: f32) -> (f32, f32) {
+    let mut best = sections[0];
+    for &s in sections {
+        if s.0 <= z {
+            best = s;
+        }
+    }
+    for pair in sections.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if z >= a.0 && z <= b.0 && (b.0 - a.0).abs() > 1e-6 {
+            let t = (z - a.0) / (b.0 - a.0);
+            let mix = |x: f32, y: f32| x + (y - x) * t;
+            return (mix(a.1, b.1), mix(a.2, b.2));
+        }
+    }
+    (best.1, best.2)
+}
+
+fn build_fantasy_head(kind: &str) -> FantasyHead {
+    let wyvern = kind == "wyvern";
+    let mut h = FantasyHead {
+        points: Vec::new(),
+        jaw: Vec::new(),
+        faces: Vec::new(),
+        colors: Vec::new(),
+    };
+    let half_w = if wyvern { 0.335 } else { 0.39 };
+    // Затылочная часть и мозговая коробка.
+    h.ellipsoid(
+        Vec3(0., 0.045, -0.48),
+        Vec3(half_w, if wyvern { 0.26 } else { 0.30 }, 0.42),
+        28,
+        16,
+        IVORY,
+        false,
+    );
+    // Верхняя морда: сужается и загибается вниз к кончику (орлиный клюв).
+    let snout: Vec<(f32, f32, f32, f32)> = if wyvern {
+        vec![
+            (-0.22, 0.055, 0.29, 0.19),
+            (-0.06, 0.05, 0.255, 0.165),
+            (0.16, 0.04, 0.205, 0.14),
+            (0.40, 0.03, 0.165, 0.115),
+            (0.64, 0.01, 0.13, 0.092),
+            (0.85, -0.02, 0.095, 0.072),
+            (0.99, -0.08, 0.07, 0.056),
+            (1.07, -0.145, 0.032, 0.026),
+            (1.11, -0.185, 0.006, 0.006),
+        ]
+    } else {
+        vec![
+            (-0.22, 0.06, 0.33, 0.20),
+            (-0.06, 0.055, 0.305, 0.185),
+            (0.15, 0.045, 0.265, 0.168),
+            (0.38, 0.025, 0.225, 0.14),
+            (0.60, 0.0, 0.185, 0.115),
+            (0.80, -0.035, 0.145, 0.09),
+            (0.93, -0.085, 0.105, 0.07),
+            (0.995, -0.135, 0.04, 0.033),
+            (1.02, -0.155, 0.007, 0.007),
+        ]
+    };
+    h.loft_z(&snout, 28, IVORY, false);
+    let z_tip = snout.last().unwrap().0;
+    // Большие глазницы с тёмной впадиной и костным кольцом.
+    let eye_x = if wyvern { 0.30 } else { 0.345 };
+    for side in [-1.0_f32, 1.0_f32] {
+        h.ellipsoid(
+            Vec3(side * (eye_x - 0.02), 0.13, -0.02),
+            Vec3(0.075, 0.115, 0.135),
+            18,
+            12,
+            SOCKET,
+            false,
+        );
+        h.torus_side(
+            Vec3(side * eye_x, 0.13, -0.02),
+            0.14,
+            0.165,
+            0.034,
+            IVORY,
+            false,
+        );
+        // Надбровная дуга.
+        h.tube(
+            &[
+                Vec3(side * 0.22, 0.235, 0.12),
+                Vec3(side * (eye_x - 0.01), 0.275, -0.04),
+                Vec3(side * (eye_x - 0.03), 0.30, -0.34),
+            ],
+            &[0.038, 0.05, 0.028],
+            10,
+            IVORY,
+            false,
+        );
+        // Скуловая дуга.
+        h.tube(
+            &[
+                Vec3(side * 0.26, -0.015, -0.53),
+                Vec3(side * 0.37, -0.04, -0.32),
+                Vec3(side * (eye_x + 0.06), -0.03, -0.08),
+                Vec3(side * 0.37, -0.05, 0.12),
+                Vec3(side * 0.27, -0.065, 0.27),
+            ],
+            &[0.06, 0.052, 0.048, 0.04, 0.026],
+            10,
+            IVORY,
+            false,
+        );
+        // Носовое отверстие.
+        let nose_z = if wyvern { 0.66 } else { 0.58 };
+        let (cy, rx) = snout_at(&snout, nose_z);
+        let _ = cy;
+        h.ellipsoid(
+            Vec3(side * rx * 0.48, 0.145, nose_z),
+            Vec3(0.052, 0.032, 0.13),
+            16,
+            10,
+            SOCKET,
+            false,
+        );
+        // Задние скуловые шипы.
+        h.cone(
+            Vec3(side * (half_w - 0.03), -0.015, -0.44),
+            Vec3(side * (half_w + 0.16), 0.04, -0.76),
+            if wyvern { 0.042 } else { 0.055 },
+            10,
+            IVORY,
+            false,
+        );
+        // Верхние зубы.
+        let zs: &[f32] = if wyvern {
+            &[0.32, 0.42, 0.52, 0.62, 0.71, 0.80, 0.88, 0.95, 1.01]
+        } else {
+            &[0.28, 0.38, 0.48, 0.57, 0.66, 0.74, 0.82, 0.89, 0.95]
+        };
+        for (i, &z) in zs.iter().enumerate() {
+            let (cy, rx) = snout_at(&snout, z);
+            let x = side * rx * 0.82;
+            let len = if i == zs.len() - 2 {
+                0.145
+            } else {
+                0.06 + 0.055 * ((i as f32 * 0.7).sin().abs())
+            };
+            let base_y = cy - 0.055;
+            h.cone(
+                Vec3(x, base_y, z),
+                Vec3(x * 0.97, base_y - len, z + 0.015),
+                0.019,
+                8,
+                TOOTH,
+                false,
+            );
+        }
+    }
+    // Носовой гребень: у дракона рог, у виверны низкий острый шип.
+    if wyvern {
+        h.cone(
+            Vec3(0., 0.15, 0.42),
+            Vec3(0., 0.28, 0.27),
+            0.034,
+            10,
+            IVORY,
+            false,
+        );
+        h.tube(
+            &[
+                Vec3(0., 0.16, 0.14),
+                Vec3(0., 0.145, 0.48),
+                Vec3(0., 0.09, 0.82),
+            ],
+            &[0.03, 0.026, 0.016],
+            8,
+            IVORY,
+            false,
+        );
+    } else {
+        h.cone(
+            Vec3(0., 0.20, 0.36),
+            Vec3(0., 0.44, 0.10),
+            0.065,
+            12,
+            IVORY,
+            false,
+        );
+        h.tube(
+            &[
+                Vec3(0., 0.19, 0.12),
+                Vec3(0., 0.17, 0.5),
+                Vec3(0., 0.10, 0.86),
+            ],
+            &[0.06, 0.05, 0.03],
+            10,
+            IVORY,
+            false,
+        );
+    }
+    // Затылочный гребень из шипов.
+    let crest = if wyvern {
+        [
+            (-0.86, 0.18, 0.030),
+            (-0.70, 0.25, 0.035),
+            (-0.52, 0.22, 0.032),
+            (-0.34, 0.15, 0.026),
+        ]
+    } else {
+        [
+            (-0.86, 0.13, 0.05),
+            (-0.70, 0.18, 0.06),
+            (-0.52, 0.16, 0.055),
+            (-0.34, 0.11, 0.045),
+        ]
+    };
+    for &(z, height, radius) in &crest {
+        h.cone(
+            Vec3(0., 0.27, z),
+            Vec3(0., 0.27 + height, z - 0.16),
+            radius,
+            10,
+            IVORY,
+            false,
+        );
+    }
+    // Нижняя челюсть: отдельная кость, слегка приоткрыта.
+    let jaw_sections: Vec<(f32, f32, f32, f32)> = if wyvern {
+        vec![
+            (-0.30, -0.16, 0.265, 0.08),
+            (-0.10, -0.17, 0.25, 0.075),
+            (0.12, -0.19, 0.22, 0.07),
+            (0.36, -0.215, 0.185, 0.062),
+            (0.60, -0.245, 0.15, 0.055),
+            (0.82, -0.28, 0.11, 0.047),
+            (0.98, -0.325, 0.065, 0.037),
+            (1.06, -0.36, 0.02, 0.016),
+            (1.08, -0.37, 0.005, 0.005),
+        ]
+    } else {
+        vec![
+            (-0.30, -0.16, 0.29, 0.085),
+            (-0.10, -0.17, 0.28, 0.08),
+            (0.10, -0.19, 0.25, 0.075),
+            (0.32, -0.21, 0.22, 0.07),
+            (0.55, -0.23, 0.18, 0.062),
+            (0.75, -0.255, 0.145, 0.055),
+            (0.90, -0.285, 0.10, 0.048),
+            (0.98, -0.31, 0.035, 0.03),
+            (1.0, -0.33, 0.008, 0.008),
+        ]
+    };
+    h.loft_z(&jaw_sections, 28, IVORY, true);
+    // Суставные головки нижней челюсти.
+    for side in [-1.0_f32, 1.0_f32] {
+        h.ellipsoid(
+            Vec3(side * 0.255, -0.16, -0.30),
+            Vec3(0.085, 0.08, 0.11),
+            18,
+            12,
+            IVORY,
+            true,
+        );
+        let zs: &[f32] = if wyvern {
+            &[0.34, 0.44, 0.54, 0.64, 0.74, 0.83, 0.91, 0.98, 1.03]
+        } else {
+            &[0.30, 0.40, 0.50, 0.59, 0.68, 0.76, 0.84, 0.90, 0.95]
+        };
+        for (i, &z) in zs.iter().enumerate() {
+            let (cy, rx) = snout_at(&jaw_sections, z);
+            let x = side * rx * 0.82;
+            let len = if i == zs.len() - 2 {
+                0.12
+            } else {
+                0.045 + 0.045 * ((i as f32 * 0.9).cos().abs())
+            };
+            let base_y = cy + 0.05;
+            h.cone(
+                Vec3(x, base_y, z),
+                Vec3(x * 0.98, base_y + len, z + 0.01),
+                0.017,
+                8,
+                TOOTH,
+                true,
+            );
+        }
+    }
+    // Задняя часть морды соединяется с корпусом.
+    let _ = z_tip;
+    h
 }
 
 const IVORY: [f32; 3] = [0.96, 0.88, 0.72];
@@ -464,14 +945,13 @@ pub(super) fn build_mesh(rig: &Rig, world: &[Xf]) -> (Vec<Tri>, usize) {
             .zip(&head.normals)
             .map(|(&(i, p), &n)| (xf_point(world[i], p), mat_vec(world[i].r, n)))
             .collect();
-        for &face in &head.faces {
+        for (fi, &face) in head.faces.iter().enumerate() {
             let p = face.map(|i| points[i].0);
             let bone = head.vertices[face[0]].0;
-
             tris.push(Tri {
                 p,
                 n: face.map(|i| points[i].1),
-                c: IVORY,
+                c: head.colors.get(fi).copied().unwrap_or(IVORY),
                 bone,
                 fibers: None,
             });

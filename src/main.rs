@@ -421,8 +421,8 @@ fn setup_anatomy(ui: &AppWindow) {
             ui.on_anatomy_orbit(move |dx, dy| {
                 {
                     let mut rt = rt.lock().unwrap();
-                    rt.camera.yaw = (rt.camera.yaw - dx * 0.22).rem_euclid(360.0);
-                    rt.camera.pitch = (rt.camera.pitch + dy * 0.18).clamp(-85.0, 85.0);
+                    rt.camera.yaw = (rt.camera.yaw - dx * 0.10).rem_euclid(360.0);
+                    rt.camera.pitch = (rt.camera.pitch + dy * 0.09).clamp(-85.0, 85.0);
                 }
                 refresh(0.0);
             });
@@ -445,7 +445,7 @@ fn setup_anatomy(ui: &AppWindow) {
             ui.on_anatomy_zoom(move |delta| {
                 {
                     let mut rt = rt.lock().unwrap();
-                    rt.camera.zoom = (rt.camera.zoom + delta).clamp(0.4, 3.0);
+                    rt.camera.zoom = (rt.camera.zoom + delta).clamp(0.5, 4.0);
                 }
                 refresh(0.0);
             });
@@ -883,8 +883,8 @@ fn setup_skull(ui: &AppWindow) {
         ui.on_skull_orbit(move |dx, dy| {
             {
                 let mut st = state.lock().unwrap();
-                st.rotation[0] = (st.rotation[0] + dy * 0.3 + 180.0).rem_euclid(360.0) - 180.0;
-                st.rotation[1] = (st.rotation[1] + dx * 0.3 + 180.0).rem_euclid(360.0) - 180.0;
+                st.rotation[0] = (st.rotation[0] + dy * 0.15 + 180.0).rem_euclid(360.0) - 180.0;
+                st.rotation[1] = (st.rotation[1] + dx * 0.15 + 180.0).rem_euclid(360.0) - 180.0;
             }
             if let Some(ui) = w.upgrade() {
                 skull_state_labels(&ui, &state.lock().unwrap());
