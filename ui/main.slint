@@ -685,6 +685,7 @@ export component AppWindow inherits Window {
     callback anatomy-reset-pose();
     callback anatomy-copy-snapshot();
     callback anatomy-save-snapshot();
+    callback anatomy-resize(int, int);
     callback anatomy-pick(float, float);
     in-out property <int> anatomy-mode: 0;
     in property <image> skull-frame;
@@ -1809,7 +1810,15 @@ export component AppWindow inherits Window {
                         Rectangle {
                             vertical-stretch: 1; border-radius: 14px; clip: true;
                             background: #181a1f;
-                            Image { width: 100%; height: 100%; source: root.anatomy-frame; image-fit: contain; }
+                            private property <int> render-width: round(self.width / 1px);
+                            private property <int> render-height: round(self.height / 1px);
+                            init => { root.anatomy-resize(self.render-width, self.render-height); }
+                            changed render-width => { root.anatomy-resize(self.render-width, self.render-height); }
+                            changed render-height => { root.anatomy-resize(self.render-width, self.render-height); }
+                            Image {
+                                width: 100%; height: 100%;
+                                source: root.anatomy-frame; image-fit: contain;
+                            }
                             if root.anatomy-models.length == 0 : Hint {
                                 horizontal-alignment: center; vertical-alignment: center;
                                 text: "Модели ещё не подготовлены. Добавьте риг в assets/anatomy/<вид>/meta.json.";
@@ -1826,10 +1835,7 @@ export component AppWindow inherits Window {
                                     if e.kind == PointerEventKind.up && e.button == PointerEventButton.left
                                         && abs(self.mouse-x - self.pressed-x) < 5px
                                         && abs(self.mouse-y - self.pressed-y) < 5px {
-                                        root.anatomy-pick(
-                                            clamp(root.image-u(self.mouse-x, self.width, self.height), 0, 1),
-                                            clamp(root.image-v(self.mouse-y, self.width, self.height), 0, 1)
-                                        );
+                                        root.anatomy-pick(self.mouse-x / self.width, self.mouse-y / self.height);
                                     }
                                 }
                                 moved => {

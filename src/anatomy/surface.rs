@@ -7,6 +7,13 @@ pub(super) enum Shape {
     #[default]
     Long,
     Short,
+    Humerus,
+    Femur,
+    Tibia,
+    Patella,
+    Sternum,
+    Ischium,
+    FreeRib,
     Vertebra,
     Caudal,
     Blade,
@@ -83,7 +90,14 @@ impl Head {
                             adjacent[b].push(c);
                             adjacent[c].push(a);
                         }
-                        for (seed, bone) in [(486, "jaw.L"), (81, "jaw.R")] {
+                        // Квадратные кости уже есть в OBJ. Они соединяют
+                        // череп с ветвями челюсти и поворачиваются отдельно.
+                        for (seed, bone) in [
+                            (486, "jaw.L"),
+                            (81, "jaw.R"),
+                            (2075, "quadrate.L"),
+                            (0, "quadrate.R"),
+                        ] {
                             let owner = index(bone)?;
                             let mut stack = vec![seed];
                             while let Some(i) = stack.pop() {
@@ -240,8 +254,10 @@ impl FantasyHead {
         let mut rings = Vec::with_capacity(6);
         for step in 0..=5 {
             let t = step as f32 / 5.;
-            let c = base.add(axis.mul(t));
-            let r = radius * (1. - t).max(0.02);
+            let c = base
+                .add(axis.mul(t))
+                .add(Vec3(0., 0., 1.35 * radius * t * (1. - t)));
+            let r = radius * (1. - t * t).max(0.).powf(0.82);
             let mut ring = Vec::with_capacity(sides);
             for j in 0..sides {
                 let a = std::f32::consts::TAU * j as f32 / sides as f32;
@@ -254,70 +270,116 @@ impl FantasyHead {
     }
 
     fn tube(&mut self, path: &[Vec3], radii: &[f32], sides: usize, color: [f32; 3], jaw: bool) {
-        let mut rings = Vec::with_capacity(path.len());
-        for (i, &p) in path.iter().enumerate() {
-            let prev = path[i.saturating_sub(1)];
-            let next = path[(i + 1).min(path.len() - 1)];
+        // Сглаживаем изломы и переносим ось сечения вдоль гребня,
+        // иначе при крутом изгибе соседние кольца перекручиваются.
+        let mut curve = Vec::new();
+        for i in 0..path.len() - 1 {
+            let a = path[i];
+            let b = path[i + 1];
+            let tangent = b
+                .sub(path[i.saturating_sub(1)])
+                .sub(path[(i + 2).min(path.len() - 1)].sub(a));
+            curve.push((a, radii[i]));
+            curve.push((
+                a.add(b).mul(0.5).add(tangent.mul(0.0625)),
+                (radii[i] + radii[i + 1]) * 0.5,
+            ));
+        }
+        curve.push((*path.last().unwrap(), *radii.last().unwrap()));
+        let mut rings = Vec::new();
+        let mut u = Self::basis_for(path[1].sub(path[0]).norm()).0;
+        for (i, &(p, r)) in curve.iter().enumerate() {
+            let prev = curve[i.saturating_sub(1)].0;
+            let next = curve[(i + 1).min(curve.len() - 1)].0;
             let axis = next.sub(prev).norm();
-            let (u, v) = Self::basis_for(axis);
-            let r = radii[i.min(radii.len() - 1)];
-            let mut ring = Vec::with_capacity(sides);
-            for j in 0..sides {
-                let a = std::f32::consts::TAU * j as f32 / sides as f32;
-                let (s, c) = a.sin_cos();
-                ring.push(p.add(u.mul(c * r)).add(v.mul(s * r)));
+            let v = axis.cross(u).norm();
+            u = v.cross(axis).norm();
+            let ring = |offset: f32, k: f32| -> Vec<_> {
+                (0..sides)
+                    .map(|j| {
+                        let (s, c) = (std::f32::consts::TAU * j as f32 / sides as f32).sin_cos();
+                        p.add(axis.mul(offset * r))
+                            .add(u.mul(c * r * k))
+                            .add(v.mul(s * r * k))
+                    })
+                    .collect()
+            };
+            if i == 0 {
+                rings.extend([ring(-0.88, 0.), ring(-0.58, 0.78)]);
             }
-            rings.push(ring);
+            rings.push(ring(0., 1.));
+            if i + 1 == curve.len() && r > 0. {
+                rings.extend([ring(0.58, 0.78), ring(0.88, 0.)]);
+            }
         }
         self.add_grid(&rings, color, jaw);
     }
 
-    fn torus_side(
-        &mut self,
-        center: Vec3,
-        ry: f32,
-        rz: f32,
-        tube: f32,
-        color: [f32; 3],
-        jaw: bool,
-    ) {
-        let (major, minor) = (22, 8);
-        let mut rings = Vec::with_capacity(major);
-        for i in 0..major {
-            let a = std::f32::consts::TAU * i as f32 / major as f32;
-            let (s, c) = a.sin_cos();
-            let p = Vec3(center.0, center.1 + ry * s, center.2 + rz * c);
-            let radial = Vec3(0., s, c);
-            let mut ring = Vec::with_capacity(minor);
-            for j in 0..minor {
-                let b = std::f32::consts::TAU * j as f32 / minor as f32;
-                let (sb, cb) = b.sin_cos();
-                ring.push(p.add(radial.mul(cb * tube)).add(Vec3(sb * tube, 0., 0.)));
-            }
-            rings.push(ring);
-        }
-        // Замыкаем кольцо по большому кругу.
-        rings.push(rings[0].clone());
-        self.add_grid(&rings, color, jaw);
+    // Наружная губа, скос и углублённое дно глазницы или ноздри.
+    // Ближняя к морде часть края ниже височной.
+    fn socket(&mut self, center: Vec3, normal: Vec3, width: f32, height: f32, slope: f32) {
+        let u = Vec3(-normal.2, 0., normal.0).norm();
+        let v = u.cross(normal).norm();
+        let ring = |scale: f32, depth: f32| -> Vec<_> {
+            (0..32)
+                .map(|j| {
+                    let (s, c) = (std::f32::consts::TAU * j as f32 / 32.).sin_cos();
+                    let a = c * normal.0.signum();
+                    center
+                        .add(u.mul(width * scale * c))
+                        .add(v.mul(height * scale * (s * (1. - 0.19 * a) - slope * a)))
+                        .add(normal.mul(height * (depth - 0.18 * a * a)))
+                })
+                .collect()
+        };
+        let lip = ring(1., 0.06);
+        self.add_grid(
+            &[
+                ring(1.34, -0.95),
+                ring(1.21, -0.05),
+                ring(1.09, 0.12),
+                lip.clone(),
+            ],
+            IVORY,
+            false,
+        );
+        self.add_grid(
+            &[lip, ring(0.86, -0.14), ring(0.58, -0.24), ring(0., -0.32)],
+            SOCKET,
+            false,
+        );
     }
-}
 
-fn snout_at(sections: &[(f32, f32, f32, f32)], z: f32) -> (f32, f32) {
-    let mut best = sections[0];
-    for &s in sections {
-        if s.0 <= z {
-            best = s;
-        }
+    // Ветви челюсти с открытым пространством под нёбом.
+    fn ramus(&mut self, side: f32, width: f32, reach: f32) {
+        let rings: Vec<Vec<Vec3>> = [
+            (-0.54, 0.25, -0.15, 0., 0.),
+            (-0.49, 0.27, -0.16, 0.059, 0.068),
+            (-0.38, 0.32, -0.21, 0.073, 0.123),
+            (-0.24, 0.34, -0.24, 0.077, 0.153),
+            (-0.1, 0.332, -0.275, 0.065, 0.12),
+            (0.05, 0.312, -0.303, 0.056, 0.093),
+            (0.22, 0.28, -0.315, 0.058, 0.084),
+            (0.45, 0.233, -0.344, 0.061, 0.072),
+            (0.63, 0.204, -0.36, 0.057, 0.073),
+            (0.81, 0.165, -0.377, 0.061, 0.084),
+            (0.93, 0.097, -0.38, 0.084, 0.09),
+            (0.98, 0.04, -0.372, 0.079, 0.072),
+            (1., 0., -0.364, 0.045, 0.033),
+            (1.012, 0., -0.36, 0., 0.),
+        ]
+        .into_iter()
+        .map(|(z, x, y, w, h)| {
+            (0..16)
+                .map(|j| {
+                    let (s, c) = (std::f32::consts::TAU * j as f32 / 16.).sin_cos();
+                    Vec3((x * side + w * c) * width, y + h * s, z * reach)
+                })
+                .collect()
+        })
+        .collect();
+        self.add_grid(&rings, IVORY, true);
     }
-    for pair in sections.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if z >= a.0 && z <= b.0 && (b.0 - a.0).abs() > 1e-6 {
-            let t = (z - a.0) / (b.0 - a.0);
-            let mix = |x: f32, y: f32| x + (y - x) * t;
-            return (mix(a.1, b.1), mix(a.2, b.2));
-        }
-    }
-    (best.1, best.2)
 }
 
 fn build_fantasy_head(kind: &str) -> FantasyHead {
@@ -328,266 +390,240 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
         faces: Vec::new(),
         colors: Vec::new(),
     };
-    let half_w = if wyvern { 0.335 } else { 0.39 };
-    // Затылочная часть и мозговая коробка.
-    h.ellipsoid(
-        Vec3(0., 0.045, -0.48),
-        Vec3(half_w, if wyvern { 0.26 } else { 0.30 }, 0.42),
-        28,
-        16,
-        IVORY,
-        false,
-    );
-    // Верхняя морда: сужается и загибается вниз к кончику (орлиный клюв).
-    let snout: Vec<(f32, f32, f32, f32)> = if wyvern {
-        vec![
-            (-0.22, 0.055, 0.29, 0.19),
-            (-0.06, 0.05, 0.255, 0.165),
-            (0.16, 0.04, 0.205, 0.14),
-            (0.40, 0.03, 0.165, 0.115),
-            (0.64, 0.01, 0.13, 0.092),
-            (0.85, -0.02, 0.095, 0.072),
-            (0.99, -0.08, 0.07, 0.056),
-            (1.07, -0.145, 0.032, 0.026),
-            (1.11, -0.185, 0.006, 0.006),
-        ]
-    } else {
-        vec![
-            (-0.22, 0.06, 0.33, 0.20),
-            (-0.06, 0.055, 0.305, 0.185),
-            (0.15, 0.045, 0.265, 0.168),
-            (0.38, 0.025, 0.225, 0.14),
-            (0.60, 0.0, 0.185, 0.115),
-            (0.80, -0.035, 0.145, 0.09),
-            (0.93, -0.085, 0.105, 0.07),
-            (0.995, -0.135, 0.04, 0.033),
-            (1.02, -0.155, 0.007, 0.007),
-        ]
-    };
-    h.loft_z(&snout, 28, IVORY, false);
-    let z_tip = snout.last().unwrap().0;
-    // Большие глазницы с тёмной впадиной и костным кольцом.
-    let eye_x = if wyvern { 0.30 } else { 0.345 };
-    for side in [-1.0_f32, 1.0_f32] {
+    let (width, reach) = if wyvern { (0.83, 1.08) } else { (1.08, 0.94) };
+    // От затылочных мыщелков через височное сужение к парным
+    // предчелюстным костям. Ширина носа растёт у корней клыков.
+    let sections = [
+        (-0.93, 0.005, 0., 0.),
+        (-0.89, 0.02, 0.19, 0.145),
+        (-0.79, 0.045, 0.32, 0.24),
+        (-0.64, 0.089, 0.394, 0.296),
+        (-0.48, 0.11, 0.408, 0.322),
+        (-0.34, 0.126, 0.365, 0.32),
+        (-0.21, 0.137, 0.298, 0.30),
+        (-0.08, 0.144, 0.248, 0.265),
+        (0.08, 0.113, 0.235, 0.246),
+        (0.23, 0.075, 0.299, 0.224),
+        (0.34, 0.063, 0.316, 0.207),
+        (0.50, 0.04, 0.265, 0.189),
+        (0.64, 0.021, 0.247, 0.176),
+        (0.75, 0.007, 0.258, 0.171),
+        (0.88, -0.003, 0.245, 0.167),
+        (0.97, -0.038, 0.196, 0.139),
+        (1.024, -0.066, 0.124, 0.103),
+        (1.048, -0.074, 0.06, 0.063),
+        (1.052, -0.075, 0., 0.),
+    ]
+    .map(|(z, y, w, h)| (z * if z > 0. { reach } else { 1. }, y, w * width, h));
+    h.loft_z(&sections, 32, IVORY, false);
+    for side in [-1., 1.] {
+        let x = side * width;
+        let p = |a, b, c| Vec3(x * a, b, c);
         h.ellipsoid(
-            Vec3(side * (eye_x - 0.02), 0.13, -0.02),
-            Vec3(0.075, 0.115, 0.135),
-            18,
-            12,
-            SOCKET,
-            false,
-        );
-        h.torus_side(
-            Vec3(side * eye_x, 0.13, -0.02),
-            0.14,
-            0.165,
-            0.034,
-            IVORY,
-            false,
-        );
-        // Надбровная дуга.
-        h.tube(
-            &[
-                Vec3(side * 0.22, 0.235, 0.12),
-                Vec3(side * (eye_x - 0.01), 0.275, -0.04),
-                Vec3(side * (eye_x - 0.03), 0.30, -0.34),
-            ],
-            &[0.038, 0.05, 0.028],
+            p(0.12, -0.062, -0.815),
+            Vec3(0.106, 0.11, 0.112),
+            14,
             10,
             IVORY,
             false,
         );
-        // Скуловая дуга.
+        // Височная и скуловая дуги охватывают орбиту, сзади остаётся окно.
         h.tube(
             &[
-                Vec3(side * 0.26, -0.015, -0.53),
-                Vec3(side * 0.37, -0.04, -0.32),
-                Vec3(side * (eye_x + 0.06), -0.03, -0.08),
-                Vec3(side * 0.37, -0.05, 0.12),
-                Vec3(side * 0.27, -0.065, 0.27),
+                p(0.28, -0.07, -0.58),
+                p(0.382, -0.089, -0.42),
+                p(0.431, -0.105, -0.26),
+                p(0.436, -0.105, -0.094),
+                p(0.406, -0.089, 0.083),
+                p(0.345, -0.056, 0.235),
+                p(0.271, -0.051, 0.368),
             ],
-            &[0.06, 0.052, 0.048, 0.04, 0.026],
-            10,
+            &[0.089, 0.078, 0.052, 0.044, 0.049, 0.063, 0.052],
+            14,
             IVORY,
             false,
         );
-        // Носовое отверстие.
-        let nose_z = if wyvern { 0.66 } else { 0.58 };
-        let (cy, rx) = snout_at(&snout, nose_z);
-        let _ = cy;
-        h.ellipsoid(
-            Vec3(side * rx * 0.48, 0.145, nose_z),
-            Vec3(0.052, 0.032, 0.13),
+        h.socket(
+            p(0.415, 0.143, -0.02),
+            Vec3(side, 0.12, 0.20).norm(),
+            if wyvern { 0.227 } else { 0.202 },
+            if wyvern { 0.19 } else { 0.172 },
+            0.22,
+        );
+        h.tube(
+            &[
+                p(0.233, 0.111, 0.293),
+                p(0.321, 0.227, 0.166),
+                p(0.376, 0.301, 0.028),
+                p(0.405, 0.357, -0.144),
+                p(0.346, 0.351, -0.347),
+                p(0.231, 0.24, -0.542),
+            ],
+            &[0.052, 0.069, 0.077, 0.088, 0.118, 0.097],
             16,
-            10,
-            SOCKET,
-            false,
-        );
-        // Задние скуловые шипы.
-        h.cone(
-            Vec3(side * (half_w - 0.03), -0.015, -0.44),
-            Vec3(side * (half_w + 0.16), 0.04, -0.76),
-            if wyvern { 0.042 } else { 0.055 },
-            10,
             IVORY,
             false,
         );
-        // Верхние зубы.
-        let zs: &[f32] = if wyvern {
-            &[0.32, 0.42, 0.52, 0.62, 0.71, 0.80, 0.88, 0.95, 1.01]
-        } else {
-            &[0.28, 0.38, 0.48, 0.57, 0.66, 0.74, 0.82, 0.89, 0.95]
-        };
-        for (i, &z) in zs.iter().enumerate() {
-            let (cy, rx) = snout_at(&snout, z);
-            let x = side * rx * 0.82;
-            let len = if i == zs.len() - 2 {
-                0.145
-            } else {
-                0.06 + 0.055 * ((i as f32 * 0.7).sin().abs())
-            };
-            let base_y = cy - 0.055;
-            h.cone(
-                Vec3(x, base_y, z),
-                Vec3(x * 0.97, base_y - len, z + 0.015),
-                0.019,
-                8,
-                TOOTH,
-                false,
-            );
-        }
-    }
-    // Носовой гребень: у дракона рог, у виверны низкий острый шип.
-    if wyvern {
-        h.cone(
-            Vec3(0., 0.15, 0.42),
-            Vec3(0., 0.28, 0.27),
-            0.034,
-            10,
+        // Передний край верхней челюсти и альвеолярный гребень.
+        h.tube(
+            &[
+                p(0.327, -0.052, 0.106),
+                p(0.296, -0.081, 0.261 * reach),
+                p(0.256, -0.094, 0.418 * reach),
+                p(0.214, -0.111, 0.625 * reach),
+                p(0.206, -0.125, 0.785 * reach),
+                p(0.167, -0.126, 0.923 * reach),
+                p(0.09, -0.128, 0.99 * reach),
+                p(0., -0.124, 1.012 * reach),
+            ],
+            &[0.048, 0.067, 0.064, 0.056, 0.065, 0.061, 0.061, 0.051],
+            14,
             IVORY,
             false,
+        );
+        h.socket(
+            p(0.198, 0.09, 0.946 * reach),
+            Vec3(side * 0.68, 0.58, 0.62).norm(),
+            0.102,
+            0.066,
+            0.18,
         );
         h.tube(
             &[
-                Vec3(0., 0.16, 0.14),
-                Vec3(0., 0.145, 0.48),
-                Vec3(0., 0.09, 0.82),
+                p(0.1, 0.294, -0.23),
+                p(0.16, 0.31, 0.025),
+                p(0.185, 0.236, 0.24),
+                p(0.15, 0.169, 0.41 * reach),
+                p(0.096, 0.162, 0.683 * reach),
+                p(0.046, 0.112, 0.941 * reach),
             ],
-            &[0.03, 0.026, 0.016],
-            8,
-            IVORY,
-            false,
-        );
-    } else {
-        h.cone(
-            Vec3(0., 0.20, 0.36),
-            Vec3(0., 0.44, 0.10),
-            0.065,
+            &[0.07, 0.071, 0.063, 0.04, 0.043, 0.032],
             12,
             IVORY,
             false,
         );
+        // У дракона широкие загнутые щёчные шипы. У виверны
+        // височный отросток продолжается назад вдоль гребня.
+        let tip = if wyvern {
+            p(0.57, 0.24, -1.13)
+        } else {
+            p(0.702, -0.07, -0.864)
+        };
         h.tube(
             &[
-                Vec3(0., 0.19, 0.12),
-                Vec3(0., 0.17, 0.5),
-                Vec3(0., 0.10, 0.86),
+                p(0.287, 0.013, -0.352),
+                p(0.405, 0.009, -0.481),
+                p(0.496, 0.022, -0.61),
+                tip,
             ],
-            &[0.06, 0.05, 0.03],
-            10,
+            &[0.114, 0.094, 0.065, 0.],
+            14,
             IVORY,
             false,
         );
-    }
-    // Затылочный гребень из шипов.
-    let crest = if wyvern {
-        [
-            (-0.86, 0.18, 0.030),
-            (-0.70, 0.25, 0.035),
-            (-0.52, 0.22, 0.032),
-            (-0.34, 0.15, 0.026),
-        ]
-    } else {
-        [
-            (-0.86, 0.13, 0.05),
-            (-0.70, 0.18, 0.06),
-            (-0.52, 0.16, 0.055),
-            (-0.34, 0.11, 0.045),
-        ]
-    };
-    for &(z, height, radius) in &crest {
-        h.cone(
-            Vec3(0., 0.27, z),
-            Vec3(0., 0.27 + height, z - 0.16),
-            radius,
-            10,
-            IVORY,
-            false,
-        );
-    }
-    // Нижняя челюсть: отдельная кость, слегка приоткрыта.
-    let jaw_sections: Vec<(f32, f32, f32, f32)> = if wyvern {
-        vec![
-            (-0.30, -0.16, 0.265, 0.08),
-            (-0.10, -0.17, 0.25, 0.075),
-            (0.12, -0.19, 0.22, 0.07),
-            (0.36, -0.215, 0.185, 0.062),
-            (0.60, -0.245, 0.15, 0.055),
-            (0.82, -0.28, 0.11, 0.047),
-            (0.98, -0.325, 0.065, 0.037),
-            (1.06, -0.36, 0.02, 0.016),
-            (1.08, -0.37, 0.005, 0.005),
-        ]
-    } else {
-        vec![
-            (-0.30, -0.16, 0.29, 0.085),
-            (-0.10, -0.17, 0.28, 0.08),
-            (0.10, -0.19, 0.25, 0.075),
-            (0.32, -0.21, 0.22, 0.07),
-            (0.55, -0.23, 0.18, 0.062),
-            (0.75, -0.255, 0.145, 0.055),
-            (0.90, -0.285, 0.10, 0.048),
-            (0.98, -0.31, 0.035, 0.03),
-            (1.0, -0.33, 0.008, 0.008),
-        ]
-    };
-    h.loft_z(&jaw_sections, 28, IVORY, true);
-    // Суставные головки нижней челюсти.
-    for side in [-1.0_f32, 1.0_f32] {
+        h.ramus(side, width, reach);
         h.ellipsoid(
-            Vec3(side * 0.255, -0.16, -0.30),
-            Vec3(0.085, 0.08, 0.11),
+            p(0.274, -0.155, -0.456),
+            Vec3(0.084, 0.083, 0.085),
             18,
+            10,
+            IVORY,
+            true,
+        );
+        h.tube(
+            &[
+                p(0.31, -0.292, -0.238),
+                p(0.334, -0.164, -0.271),
+                p(0.325, -0.037, -0.341),
+                p(0.294, 0.043, -0.41),
+            ],
+            &[0.08, 0.071, 0.048, 0.014],
             12,
             IVORY,
             true,
         );
-        let zs: &[f32] = if wyvern {
-            &[0.34, 0.44, 0.54, 0.64, 0.74, 0.83, 0.91, 0.98, 1.03]
-        } else {
-            &[0.30, 0.40, 0.50, 0.59, 0.68, 0.76, 0.84, 0.90, 0.95]
-        };
-        for (i, &z) in zs.iter().enumerate() {
-            let (cy, rx) = snout_at(&jaw_sections, z);
-            let x = side * rx * 0.82;
-            let len = if i == zs.len() - 2 {
-                0.12
-            } else {
-                0.045 + 0.045 * ((i as f32 * 0.9).cos().abs())
-            };
-            let base_y = cy + 0.05;
+        for (i, (z, a, len)) in [
+            (0.165, 0.31, 0.079),
+            (0.255, 0.292, 0.107),
+            (0.346, 0.271, 0.12),
+            (0.437, 0.246, 0.092),
+            (0.515, 0.23, 0.085),
+            (0.694, 0.208, 0.118),
+            (0.778, 0.201, 0.148),
+            (0.864, 0.19, 0.123),
+            (0.928, 0.154, 0.109),
+            (0.977, 0.099, 0.097),
+            (1.003, 0.034, 0.087),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = -0.108 - 0.05 * z;
+            let r = if i == 6 { 0.038 } else { 0.028 };
             h.cone(
-                Vec3(x, base_y, z),
-                Vec3(x * 0.98, base_y + len, z + 0.01),
-                0.017,
-                8,
+                p(a, base, z * reach),
+                p(a * 0.96, base - len, z * reach - 0.035),
+                r,
+                10,
+                TOOTH,
+                false,
+            );
+            let low = -0.227 - 0.093 * z;
+            h.cone(
+                p(a * 0.86, low, (z - 0.032) * reach),
+                p(a * 0.82, low + 0.74 * len, (z - 0.059) * reach),
+                r * 0.81,
+                10,
                 TOOTH,
                 true,
             );
         }
     }
-    // Задняя часть морды соединяется с корпусом.
-    let _ = z_tip;
+    if wyvern {
+        // Высокий тонкий теменной парус с опорой вдоль всей коробки.
+        h.loft_z(
+            &[
+                (-1.29, 0.67, 0., 0.),
+                (-1.04, 0.548, 0.025, 0.072),
+                (-0.818, 0.457, 0.046, 0.168),
+                (-0.646, 0.401, 0.069, 0.211),
+                (-0.37, 0.371, 0.081, 0.182),
+                (-0.08, 0.357, 0.065, 0.123),
+                (0.228, 0.249, 0.038, 0.068),
+                (0.475, 0.209, 0., 0.),
+            ],
+            16,
+            IVORY,
+            false,
+        );
+    } else {
+        h.tube(
+            &[
+                Vec3(0., 0.184, 0.39),
+                Vec3(0., 0.283, 0.381),
+                Vec3(0., 0.383, 0.329),
+                Vec3(0., 0.51, 0.227),
+            ],
+            &[0.117, 0.089, 0.055, 0.],
+            16,
+            IVORY,
+            false,
+        );
+        for (z, y, length) in [
+            (-0.73, 0.255, 0.205),
+            (-0.54, 0.334, 0.229),
+            (-0.33, 0.357, 0.168),
+        ] {
+            h.cone(
+                Vec3(0., y, z),
+                Vec3(0., y + length, z - 0.21),
+                0.097,
+                14,
+                IVORY,
+                false,
+            );
+        }
+    }
     h
 }
 
@@ -705,7 +741,7 @@ impl Surface<'_> {
             let end = insertion.unwrap_or(Vec3(0., l, 0.));
             let a = Vec3::from(a);
             let b = Vec3::from(b).add(end.sub(Vec3(0., l, 0.)));
-            let sections = std::array::from_fn::<_, 7, _>(|i| {
+            let mut sections = std::array::from_fn::<_, 7, _>(|i| {
                 let t = i as f32 / 6.;
                 let u = 1. - t;
                 let p = a
@@ -714,12 +750,79 @@ impl Surface<'_> {
                     .add(end.mul(t * t * t));
                 (p, r * (1.15 - 0.32 * t), r * 0.78)
             });
+            if bone.shape == FreeRib {
+                sections[5].1 *= 0.65;
+                sections[5].2 *= 0.65;
+                sections[6] = (end, 0., 0.);
+            }
             self.sweep(xf, &sections, 7, false);
             return;
         }
         // Продольные профили в долях длины и радиуса. У лопатки и таза
         // расширяется пластина, у трубчатой кости — суставные концы.
         let profile: &[[f32; 4]] = match bone.shape {
+            Humerus => &[
+                [-0.11, 0., 0., 0.],
+                [-0.055, 0.96, 1.03, -0.08],
+                [0.045, 1.31, 1.4, -0.15],
+                [0.19, 1.08, 1.26, -0.24],
+                [0.39, 0.87, 0.99, -0.19],
+                [0.62, 0.68, 0.75, 0.13],
+                [0.84, 0.98, 0.91, 0.18],
+                [0.95, 1.23, 1.1, 0.],
+                [1.035, 0.78, 0.67, -0.1],
+                [1.07, 0., 0., 0.],
+            ],
+            Femur => &[
+                [-0.1, 0., 0., 0.],
+                [-0.04, 0.92, 0.89, 0.],
+                [0.04, 1.28, 1.12, 0.],
+                [0.18, 1.01, 0.88, 0.06],
+                [0.36, 0.84, 0.79, 0.],
+                [0.6, 0.68, 0.74, -0.2],
+                [0.78, 0.86, 0.94, -0.21],
+                [0.9, 1.17, 1.31, -0.09],
+                [0.99, 1.15, 1.04, 0.08],
+                [1.06, 0., 0., 0.1],
+            ],
+            Tibia => &[
+                [-0.06, 0., 0., 0.],
+                [0., 1.48, 1.27, 0.],
+                [0.1, 1.24, 1.45, -0.36],
+                [0.24, 0.94, 1.12, -0.38],
+                [0.48, 0.72, 0.8, -0.13],
+                [0.74, 0.71, 0.74, 0.12],
+                [0.91, 0.96, 0.94, 0.07],
+                [0.99, 1.14, 1.11, 0.],
+                [1.04, 0., 0., 0.],
+            ],
+            Patella => &[
+                [-0.03, 0., 0., 0.],
+                [0.1, 0.81, 0.59, 0.],
+                [0.31, 1.1, 0.8, -0.12],
+                [0.55, 1., 0.73, -0.17],
+                [0.86, 0.53, 0.49, -0.06],
+                [1.03, 0., 0., 0.],
+            ],
+            Sternum => &[
+                [-0.025, 0., 0., 0.],
+                [0.03, 0.53, 0.88, 0.],
+                [0.19, 0.66, 1.37, -0.22],
+                [0.41, 0.95, 1.19, -0.32],
+                [0.72, 1.26, 0.84, -0.15],
+                [0.91, 1.48, 0.53, 0.],
+                [1.04, 0., 0., 0.],
+            ],
+            Ischium => &[
+                [-0.08, 0., 0., 0.],
+                [0.04, 1., 1.28, 0.],
+                [0.22, 0.73, 1.05, 0.],
+                [0.51, 0.56, 0.84, 0.12],
+                [0.78, 0.76, 1.13, 0.38],
+                [0.93, 1.04, 1.31, 0.52],
+                [1.04, 0.77, 0.83, 0.56],
+                [1.09, 0., 0., 0.54],
+            ],
             Short => &[
                 [-0.08, 0., 0., 0.],
                 [0.01, 0.74, 1.05, 0.],
@@ -735,18 +838,22 @@ impl Surface<'_> {
                 [1.05, 0.79, 0.68, 0.],
             ],
             Blade => &[
-                [0., 0., 0.5, 0.],
-                [0.03, 0.3, 2.1, 0.],
-                [0.16, 0.37, 2.55, 0.15],
-                [0.56, 0.42, 1.58, 0.22],
+                [-0.06, 0., 0., -0.3],
+                [0., 0.23, 1.92, -0.22],
+                [0.08, 0.32, 2.7, 0.],
+                [0.18, 0.34, 2.97, 0.14],
+                [0.4, 0.38, 2.35, 0.36],
+                [0.64, 0.41, 1.35, 0.3],
                 [0.85, 0.53, 0.76, 0.],
                 [0.96, 0.95, 1.05, 0.],
                 [1.04, 0., 0., 0.],
             ],
             Ilium => &[
                 [-0.06, 0., 0., 0.],
-                [0.05, 1.55, 1.8, 0.],
-                [0.32, 1.06, 1.59, 0.],
+                [0.035, 1.39, 1.46, 0.],
+                [0.13, 1.96, 1.68, 0.04],
+                [0.3, 1.54, 1.51, 0.],
+                [0.47, 0.89, 1.08, 0.06],
                 [0.68, 0.54, 0.8, 0.15],
                 [0.93, 0.96, 1.08, 0.],
                 [1.08, 0., 0., 0.],
@@ -760,10 +867,12 @@ impl Surface<'_> {
             ],
             Vertebra | Caudal => &[
                 [-0.09, 0., 0., 0.],
-                [0.03, 0.89, 0.82, 0.],
+                [0., 0.84, 0.78, 0.],
+                [0.11, 0.94, 0.85, 0.],
                 [0.32, 0.77, 0.83, -0.1],
                 [0.66, 0.66, 0.7, 0.],
-                [0.93, 0.85, 0.78, 0.],
+                [0.87, 0.84, 0.81, 0.],
+                [1., 0.83, 0.76, 0.],
                 [1.08, 0., 0., 0.],
             ],
             Claw => &[
@@ -774,9 +883,11 @@ impl Surface<'_> {
                 [1., 0., 0., 0.],
             ],
             Spine => &[
-                [0., 0.73, 1.5, 0.],
-                [0.5, 0.52, 1.08, 0.],
-                [0.95, 0.57, 0.88, 0.],
+                [0., 1., 1.55, 0.],
+                [0.19, 1.15, 1.56, 0.],
+                [0.56, 0.64, 1.14, 0.12],
+                [0.9, 0.53, 0.95, 0.12],
+                [0.97, 0.71, 1.05, 0.],
                 [1., 0., 0., 0.],
             ],
             Hoof => {
@@ -829,11 +940,47 @@ impl Surface<'_> {
                 [1.05, 0., 0., 0.],
             ],
         };
-        let mut sections = [(Vec3::default(), 0., 0.); 9];
+        let mut sections = [(Vec3::default(), 0., 0.); 10];
         for (out, &[t, w, h, d]) in sections.iter_mut().zip(profile) {
             *out = (Vec3(0., t * l, d * r), w.max(0.005) * r, h.max(0.005) * r);
         }
         self.sweep(xf, &sections[..profile.len()], 10, false);
+        // Парные мыщелки формируют блок сустава. На бедре снаружи
+        // выступает большой вертел, с внутренней стороны — головка.
+        if matches!(bone.shape, Humerus | Femur) {
+            for sign in [-1., 1.] {
+                let x = sign * r * 0.56;
+                self.sweep(
+                    xf,
+                    &[
+                        (Vec3(x, l - 1.55 * r, 0.), 0., 0.),
+                        (Vec3(x, l - 0.73 * r, 0.26 * r), 0.66 * r, 1.06 * r),
+                        (Vec3(x, l, 0.31 * r), 0.64 * r, 0.94 * r),
+                        (Vec3(x, l + 0.49 * r, 0.31 * r), 0.48 * r, 0.62 * r),
+                        (Vec3(x, l + 0.72 * r, 0.31 * r), 0., 0.),
+                    ],
+                    10,
+                    false,
+                );
+                if bone.shape == Femur {
+                    let outer = (sign > 0.) == bone.id.ends_with('L');
+                    let x = x * if outer { 2. } else { 1.43 };
+                    let h = if outer { 1.28 * r } else { 0.89 * r };
+                    self.sweep(
+                        xf,
+                        &[
+                            (Vec3(x, -h, 0.), 0., 0.),
+                            (Vec3(x, -h * 0.68, 0.), 0.51 * r, 0.64 * r),
+                            (Vec3(x, 0., 0.), 0.74 * r, 0.88 * r),
+                            (Vec3(x * 0.74, r, 0.), 0.66 * r, 0.73 * r),
+                            (Vec3(x * 0.42, r * 2., 0.), 0., 0.),
+                        ],
+                        10,
+                        false,
+                    );
+                }
+            }
+        }
         if bone.shape == Sacrum {
             for j in 0..4 {
                 let base = xf_mul(
@@ -859,8 +1006,19 @@ impl Surface<'_> {
             let [span, height] = bone
                 .processes
                 .unwrap_or([if bone.shape == Vertebra { 2.1 } else { 1.26 }, 0.]);
+            // У млекопитающих и крылатых цепь хвоста идёт от крестца
+            // назад. У змеи весь ряд, включая хвост, идёт к голове.
+            let dorsal = if bone.shape == Caudal && bone.id.starts_with("tail") {
+                1.
+            } else {
+                -1.
+            };
             if height > 0. {
-                let arch = xf_mul(xf, rot_x(-90.), Vec3(0., l * 0.52, -0.42 * r));
+                let arch = xf_mul(
+                    xf,
+                    rot_x(dorsal * 90.),
+                    Vec3(0., l * 0.52, dorsal * 0.42 * r),
+                );
                 self.sweep(
                     arch,
                     &[
@@ -875,13 +1033,18 @@ impl Surface<'_> {
                 );
             }
             for side in [-1., 1.] {
-                let base = xf_mul(xf, rot_z(side * 73.), Vec3(0., l * 0.38, -0.39 * r));
+                let base = xf_mul(xf, rot_z(side * 73.), Vec3(0., l * 0.38, dorsal * 0.39 * r));
                 self.sweep(
                     base,
                     &[
                         (Vec3::default(), l * 0.32, r * 0.48),
-                        (Vec3(0., r * span * 0.72, -r * 0.21), l * 0.27, r * 0.22),
-                        (Vec3(0., r * span, -r * 0.33), l * 0.16, r * 0.08),
+                        (
+                            Vec3(0., r * span * 0.72, dorsal * r * 0.21),
+                            l * 0.27,
+                            r * 0.22,
+                        ),
+                        (Vec3(0., r * span, dorsal * r * 0.33), l * 0.16, r * 0.11),
+                        (Vec3(0., r * span * 1.04, dorsal * r * 0.34), 0., 0.),
                     ],
                     6,
                     false,
@@ -894,9 +1057,9 @@ impl Surface<'_> {
                 rot_x(0.),
                 Vec3(
                     if bone.id.ends_with('L') {
-                        r * 0.4
+                        r * 0.31
                     } else {
-                        -r * 0.4
+                        -r * 0.31
                     },
                     0.,
                     0.,
@@ -905,8 +1068,9 @@ impl Surface<'_> {
             self.sweep(
                 ridge,
                 &[
-                    (Vec3(0., 0.04 * l, 0.), r * 0.1, r * 0.13),
-                    (Vec3(0., 0.52 * l, 0.), r * 0.44, r * 0.19),
+                    (Vec3(0., 0.06 * l, 0.), r * 0.19, r * 0.14),
+                    (Vec3(0., 0.42 * l, 0.), r * 0.54, r * 0.25),
+                    (Vec3(0., 0.72 * l, 0.), r * 0.48, r * 0.17),
                     (Vec3(0., 0.91 * l, 0.), r * 0.12, r * 0.12),
                 ],
                 6,
@@ -1394,8 +1558,8 @@ fn cheek_muscles_cover_the_jaw_in_both_profiles() {
                 pitch: 0.,
                 zoom: 1.,
             };
-            let frame = render(rig, &pose, camera, Layer::Muscles, None, 620);
-            let bare = render(rig, &pose, camera, Layer::Skeleton, None, 620);
+            let frame = render(rig, &pose, camera, Layer::Muscles, None, [620; 2]);
+            let bare = render(rig, &pose, camera, Layer::Skeleton, None, [620; 2]);
             let jaw = bare
                 .owners
                 .iter()
@@ -1432,7 +1596,12 @@ fn head_parts_and_muscle_attachments_follow_the_rig() {
             .filter(|(_, b)| b.shape == Shape::Head)
         {
             assert!(
-                head.vertices.iter().filter(|(k, _)| *k == i).count() > 900,
+                head.vertices.iter().filter(|(k, _)| *k == i).count()
+                    > if b.id.starts_with("quadrate.") {
+                        110
+                    } else {
+                        900
+                    },
                 "{id} {}",
                 b.id
             );

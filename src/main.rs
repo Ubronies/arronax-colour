@@ -158,6 +158,7 @@ fn setup_sphere(ui: &AppWindow) {
 
 #[derive(Clone)]
 struct AnatomyRequest {
+    viewport: [u32; 2],
     rig: Arc<anatomy::Rig>,
     model: usize,
     pose: anatomy::Pose,
@@ -167,6 +168,7 @@ struct AnatomyRequest {
 }
 
 struct AnatomyRuntime {
+    viewport: [u32; 2],
     rigs: Vec<Arc<anatomy::Rig>>,
     model: usize,
     bone: usize,
@@ -207,9 +209,13 @@ fn anatomy_effective_pose(rt: &AnatomyRuntime, time: f32) -> anatomy::Pose {
 }
 
 fn anatomy_request(rt: &AnatomyRuntime, time: f32) -> Option<AnatomyRequest> {
+    if rt.viewport.contains(&0) {
+        return None;
+    }
     let rig = rt.rigs.get(rt.model)?.clone();
     let selected = (rt.bone < rig.bones.len()).then_some(rt.bone);
     Some(AnatomyRequest {
+        viewport: rt.viewport,
         pose: anatomy_effective_pose(rt, time),
         model: rt.model,
         rig,
@@ -320,6 +326,7 @@ fn setup_anatomy(ui: &AppWindow) {
         .map(|r| anatomy::Pose::for_rig(r))
         .unwrap_or_default();
     let runtime = Arc::new(Mutex::new(AnatomyRuntime {
+        viewport: [0; 2],
         model: 0,
         bone: 0,
         layer: anatomy::Layer::Both,
@@ -353,7 +360,7 @@ fn setup_anatomy(ui: &AppWindow) {
                     req.camera,
                     req.layer,
                     req.selected,
-                    620,
+                    req.viewport,
                 );
                 let last_frame = last_frame.clone();
                 if weak
@@ -616,6 +623,21 @@ fn setup_anatomy(ui: &AppWindow) {
         {
             let rt = runtime.clone();
             let refresh = refresh.clone();
+            ui.on_anatomy_resize(move |width, height| {
+                let viewport = [width.max(0) as u32, height.max(0) as u32];
+                {
+                    let mut rt = rt.lock().unwrap();
+                    if rt.viewport == viewport {
+                        return;
+                    }
+                    rt.viewport = viewport;
+                }
+                refresh(0.);
+            });
+        }
+        {
+            let rt = runtime.clone();
+            let refresh = refresh.clone();
             let w = w.clone();
             let last_frame = last_frame.clone();
             ui.on_anatomy_pick(move |nx, ny| {
@@ -626,7 +648,7 @@ fn setup_anatomy(ui: &AppWindow) {
                         .unwrap()
                         .as_ref()
                         .filter(|(index, _)| *index == rt.model)
-                        .and_then(|(_, f)| f.pick(nx, ny));
+                        .and_then(|(_, f)| f.pick_viewport(nx, ny, rt.viewport));
                     if let Some(index) = picked {
                         rt.bone = index;
                     }

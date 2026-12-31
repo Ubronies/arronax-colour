@@ -5,6 +5,8 @@
 
 use serde::Deserialize;
 use std::path::Path;
+#[cfg(test)]
+mod audit;
 mod surface;
 use surface::{build_mesh, Head, HeadMesh, Shape};
 
@@ -107,7 +109,7 @@ pub struct Animation {
     #[serde(default)]
     translation: Vec<[f32; 4]>,
     #[serde(skip)]
-    frame: std::sync::OnceLock<Vec<Vec3>>,
+    frame: std::sync::Arc<std::sync::OnceLock<Vec<Vec3>>>,
     #[serde(default)]
     smooth: bool,
 }
@@ -417,7 +419,7 @@ fn camera_basis(camera: Camera) -> (Vec3, Vec3, Vec3) {
 impl View {
     /// Рамка по всем вершинам всех поверхностей: заметный запас со всех сторон,
     /// поэтому крылья, рога, перепонки и хвост не обрезаются при повороте.
-    fn fit<'a>(points: impl Iterator<Item = &'a Vec3>, camera: Camera, size: u32) -> Self {
+    fn fit<'a>(points: impl Iterator<Item = &'a Vec3>, camera: Camera, size: [u32; 2]) -> Self {
         let (right, up, forward) = camera_basis(camera);
         let mut min = [f32::INFINITY; 2];
         let mut max = [f32::NEG_INFINITY; 2];
@@ -431,13 +433,15 @@ impl View {
             min = [-1.0; 2];
             max = [1.0; 2];
         }
-        let span = (max[0] - min[0]).max(max[1] - min[1]).max(0.1);
-        let half = size as f32 * 0.5;
-        // 0.84 от половины кадра: около 16% запаса по краям.
-        let scale = 1.68 * half * camera.zoom.clamp(0.5, 4.0) / span;
+        // С каждой стороны 24 px плюс 15 % проекции модели.
+        let [w, h] = size.map(|n| n as f32);
+        let scale = ((w - 48.) / (max[0] - min[0]).max(0.1))
+            .min((h - 48.) / (max[1] - min[1]).max(0.1))
+            * camera.zoom.clamp(0.5, 4.)
+            / 1.30;
         let offset = Vec3(
-            half - (max[0] + min[0]) * 0.5 * scale,
-            half - (max[1] + min[1]) * 0.5 * scale,
+            w * 0.5 - (max[0] + min[0]) * 0.5 * scale,
+            h * 0.5 - (max[1] + min[1]) * 0.5 * scale,
             0.,
         );
         Self {
@@ -449,9 +453,9 @@ impl View {
         }
     }
 
-    // Кэш всех вершин за 12 фаз клипа: рамка не «дышит» во время анимации
-    // и пересчитывается под текущий ракурс без пересчёта поз.
-    fn for_pose(rig: &Rig, pose: &Pose, tris: &[Tri], camera: Camera, size: u32) -> Self {
+    // Кэш общий для запросов фонового рендера. Углы малых боксов
+    // ограничивают все вершины группы треугольников при любом ракурсе.
+    fn for_pose(rig: &Rig, pose: &Pose, tris: &[Tri], camera: Camera, size: [u32; 2]) -> Self {
         if let Some((index, clip)) = pose
             .clip
             .and_then(|i| rig.animations.get(i).map(|c| (i, c)))
@@ -462,13 +466,39 @@ impl View {
                     let sample = rig.sample_animation(index, clip.duration * step as f32 / 12.);
                     let world = world_transforms(rig, &sample);
                     let (mesh, _) = build_mesh(rig, &world);
-                    for p in mesh.iter().flat_map(|t| t.p) {
-                        points.push(p);
+                    for part in mesh.chunk_by(|a, b| a.bone == b.bone) {
+                        for group in part.chunks(48) {
+                            let mut lo = group[0].p[0];
+                            let mut hi = lo;
+                            for p in group.iter().flat_map(|t| t.p) {
+                                lo = Vec3(lo.0.min(p.0), lo.1.min(p.1), lo.2.min(p.2));
+                                hi = Vec3(hi.0.max(p.0), hi.1.max(p.1), hi.2.max(p.2));
+                            }
+                            for x in [lo.0, hi.0] {
+                                for y in [lo.1, hi.1] {
+                                    points.extend([Vec3(x, y, lo.2), Vec3(x, y, hi.2)]);
+                                }
+                            }
+                        }
                     }
                 }
                 points
             });
-            return Self::fit(points.iter(), camera, size);
+            let mut view = Self::fit(points.iter(), camera, size);
+            // Запас между отсчётами. Ручная поза поверх клипа может
+            // выходить даже за общий объём движения.
+            let center = Vec3(size[0] as f32 * 0.5, size[1] as f32 * 0.5, 0.);
+            view.scale *= 0.96;
+            view.offset = center.add(view.offset.sub(center).mul(0.96));
+            let limit = |half: f32| (half - 24.) / 1.30 * camera.zoom.clamp(0.5, 4.);
+            let vertices = tris.iter().flat_map(|t| t.p.iter());
+            if vertices.clone().any(|&p| {
+                let v = view.project(p).sub(center);
+                v.0.abs() > limit(center.0) || v.1.abs() > limit(center.1)
+            }) {
+                return Self::fit(points.iter().chain(vertices), camera, size);
+            }
+            return view;
         }
         Self::fit(tris.iter().flat_map(|t| t.p.iter()), camera, size)
     }
@@ -488,16 +518,31 @@ pub struct Frame {
 }
 
 impl Frame {
+    // Пока рендер догоняет ресайз, Slint центрирует старый кадр
+    // в новом прямоугольнике (image-fit: contain).
+    pub fn pick_viewport(&self, nx: f32, ny: f32, viewport: [u32; 2]) -> Option<usize> {
+        let [w, h] = viewport.map(|n| n as f32);
+        let sx = w / self.image.width() as f32;
+        let sy = h / self.image.height() as f32;
+        let scale = sx.min(sy);
+        if scale <= 0. {
+            return None;
+        }
+        self.pick((nx - 0.5) * sx / scale + 0.5, (ny - 0.5) * sy / scale + 0.5)
+    }
+
     /// Берём видимую поверхность именно из показанного кадра, включая движение.
-    pub fn pick(&self, nx: f32, ny: f32) -> Option<usize> {
-        let size = self.image.width() as i32;
-        let coord = |n: f32| (n * size as f32) as i32;
-        let (x, y) = (coord(nx), coord(ny));
+    fn pick(&self, nx: f32, ny: f32) -> Option<usize> {
+        if !(0.0..1.0).contains(&nx) || !(0.0..1.0).contains(&ny) {
+            return None;
+        }
+        let (w, h) = (self.image.width() as i32, self.image.height() as i32);
+        let (x, y) = ((nx * w as f32) as i32, (ny * h as f32) as i32);
         let mut best = None;
         for dy in -5..=5 {
             for dx in -5..=5 {
-                if (0..size).contains(&(x + dx)) && (0..size).contains(&(y + dy)) {
-                    let i = self.owners[((y + dy) * size + x + dx) as usize];
+                if (0..w).contains(&(x + dx)) && (0..h).contains(&(y + dy)) {
+                    let i = self.owners[((y + dy) * w + x + dx) as usize];
                     let dist = dx * dx + dy * dy;
                     if i != usize::MAX && best.is_none_or(|(d, _)| dist < d) {
                         best = Some((dist, i))
@@ -509,23 +554,37 @@ impl Frame {
     }
 }
 
-/// Программный рендер кадра. Размер квадратный, `size × size`.
+/// Программный рендер кадра. Размер задаёт рабочая область Slint.
 pub fn render(
     rig: &Rig,
     pose: &Pose,
     camera: Camera,
     layer: Layer,
     selected: Option<usize>,
-    size: u32,
+    size: [u32; 2],
 ) -> Frame {
-    let size = size.clamp(128, 1024);
+    let ratio = (size[0].max(size[1]) as f32 / 2560.).max(1.);
+    let size = size.map(|v| ((v as f32 / ratio).round() as u32).max(64));
     let world = world_transforms(rig, pose);
     // Рамка одна для всех слоёв: по полному набору поверхностей, иначе переключение
     // «Скелет / Мышцы / Вместе» сдвигало бы модель и ломало выбор кости по кадру.
     let (tris, split) = build_mesh(rig, &world);
     let view = View::for_pose(rig, pose, &tris, camera, size);
-    let count = (size * size) as usize;
-    let mut image = image::RgbaImage::from_pixel(size, size, image::Rgba([24, 26, 31, 255]));
+    rasterize(rig, &tris, split, &view, layer, selected, size)
+}
+
+fn rasterize(
+    rig: &Rig,
+    tris: &[Tri],
+    split: usize,
+    view: &View,
+    layer: Layer,
+    selected: Option<usize>,
+    size: [u32; 2],
+) -> Frame {
+    let [width, height] = size;
+    let count = (width * height) as usize;
+    let mut image = image::RgbaImage::from_pixel(width, height, image::Rgba([24, 26, 31, 255]));
     let mut depth = vec![f32::INFINITY; count];
     let mut owners = vec![usize::MAX; count];
     let light = view
@@ -579,8 +638,8 @@ pub fn render(
                 + gloss * n.dot(half_vector).max(0.).powi(22)
                 + 0.16 * (1. - dot.abs()).powi(3)
         });
-        for y in min_y.max(0)..=max_y.min(size as i32 - 1) {
-            for x in min_x.max(0)..=max_x.min(size as i32 - 1) {
+        for y in min_y.max(0)..=max_y.min(height as i32 - 1) {
+            for x in min_x.max(0)..=max_x.min(width as i32 - 1) {
                 let px = x as f32;
                 let py = y as f32;
                 let w0 = ((sx1 - px) * (sy2 - py) - (sx2 - px) * (sy1 - py)) * inv_area;
@@ -590,7 +649,7 @@ pub fn render(
                     continue;
                 }
                 let z = w0 * z0 + w1 * z1 + w2 * z2;
-                let idx = (y * size as i32 + x) as usize;
+                let idx = (y * width as i32 + x) as usize;
                 if z >= depth[idx] {
                     continue;
                 }
@@ -623,7 +682,7 @@ pub fn render(
         }
     }
     // Короткие контактные тени у перекрывающихся поверхностей.
-    let stride = size as usize;
+    let stride = width as usize;
     for (i, p) in image.pixels_mut().enumerate() {
         if owners[i] == usize::MAX
             || i < stride * 3
@@ -742,8 +801,24 @@ mod tests {
     fn render_draws_skeleton_muscles_and_selection() {
         let rig = demo();
         let pose = Pose::for_rig(&rig);
-        let skeleton = render(&rig, &pose, Camera::default(), Layer::Skeleton, None, 200).image;
-        let muscles = render(&rig, &pose, Camera::default(), Layer::Muscles, None, 200).image;
+        let skeleton = render(
+            &rig,
+            &pose,
+            Camera::default(),
+            Layer::Skeleton,
+            None,
+            [200; 2],
+        )
+        .image;
+        let muscles = render(
+            &rig,
+            &pose,
+            Camera::default(),
+            Layer::Muscles,
+            None,
+            [200; 2],
+        )
+        .image;
         assert_eq!(skeleton.dimensions(), (200, 200));
         let lit = |img: &image::RgbaImage| {
             img.pixels()
@@ -758,7 +833,7 @@ mod tests {
             Camera::default(),
             Layer::Skeleton,
             rig.bone_index("neck"),
-            200,
+            [200; 2],
         )
         .image;
         let accent = |img: &image::RgbaImage| {
@@ -812,7 +887,7 @@ mod tests {
             }
             let pose = Pose::for_rig(&rig);
             for layer in [Layer::Skeleton, Layer::Muscles] {
-                let img = render(&rig, &pose, Camera::default(), layer, None, 160).image;
+                let img = render(&rig, &pose, Camera::default(), layer, None, [160; 2]).image;
                 assert!(
                     img.pixels().filter(|p| p[0] > 80).count() > 50,
                     "{}",
@@ -901,7 +976,7 @@ mod tests {
             for (i, clip) in rig.animations.iter().enumerate() {
                 let sample = rig.sample_animation(i, 0.);
                 let (tris, _) = build_mesh(rig, &world_transforms(rig, &sample));
-                let view = View::for_pose(rig, &sample, &tris, rig.camera(), 620);
+                let view = View::for_pose(rig, &sample, &tris, rig.camera(), [620; 2]);
                 for step in 0..32 {
                     let pose = rig.sample_animation(i, clip.duration * step as f32 / 32.);
                     let world = world_transforms(rig, &pose);
@@ -943,65 +1018,47 @@ mod tests {
                 head.colors.iter().any(|c| *c == [0.11, 0.08, 0.065]),
                 "{id}: нет тёмных глазниц/ноздрей"
             );
-            let pose = Pose::default();
+            let check = |pose: &Pose, camera: Camera, layer| {
+                let frame = render(rig, pose, camera, layer, None, [320; 2]);
+                let mut edge = 320;
+                for (x, y, p) in frame.image.enumerate_pixels() {
+                    if p.0 != [24, 26, 31, 255] {
+                        edge = edge.min(x).min(y).min(319 - x).min(319 - y);
+                    }
+                }
+                // (320 - 48) / 1.3 ≈ 209, по 55 пикселей с каждой стороны.
+                assert!(
+                    (54..160).contains(&edge),
+                    "{id} {camera:?} {layer:?} {edge}"
+                );
+            };
             for yaw in (0..360).step_by(45) {
-                for pitch in [-25.0, 15.0] {
+                for pitch in [-85., -25., 15., 85.] {
                     let camera = Camera {
                         yaw: yaw as f32,
                         pitch,
-                        zoom: 1.0,
+                        zoom: 1.,
                     };
                     for layer in [Layer::Skeleton, Layer::Muscles, Layer::Both] {
-                        let img = render(rig, &pose, camera, layer, None, 320).image;
-                        for x in 0..320 {
-                            for y in [0, 319] {
-                                assert_eq!(
-                                    img.get_pixel(x, y).0,
-                                    [24, 26, 31, 255],
-                                    "{id} yaw={yaw} pitch={pitch} {layer:?}: обрезано сверху/снизу"
-                                );
-                            }
-                        }
-                        for y in 0..320 {
-                            for x in [0, 319] {
-                                assert_eq!(
-                                    img.get_pixel(x, y).0,
-                                    [24, 26, 31, 255],
-                                    "{id} yaw={yaw} pitch={pitch} {layer:?}: обрезано слева/справа"
-                                );
-                            }
-                        }
+                        check(&Pose::default(), camera, layer);
                     }
                 }
             }
             for (i, clip) in rig.animations.iter().enumerate() {
-                for step in 0..4 {
-                    let sample = rig.sample_animation(i, clip.duration * step as f32 / 4.0);
-                    let img = render(rig, &sample, rig.camera(), Layer::Both, None, 320).image;
-                    for x in 0..320 {
-                        assert_eq!(
-                            img.get_pixel(x, 0).0,
-                            [24, 26, 31, 255],
-                            "{id} клип {i} шаг {step}"
-                        );
-                        assert_eq!(
-                            img.get_pixel(x, 319).0,
-                            [24, 26, 31, 255],
-                            "{id} клип {i} шаг {step}"
-                        );
-                    }
-                    for y in 0..320 {
-                        assert_eq!(
-                            img.get_pixel(0, y).0,
-                            [24, 26, 31, 255],
-                            "{id} клип {i} шаг {step}"
-                        );
-                        assert_eq!(
-                            img.get_pixel(319, y).0,
-                            [24, 26, 31, 255],
-                            "{id} клип {i} шаг {step}"
-                        );
-                    }
+                let mut previous = None;
+                for step in 0..8 {
+                    let mut sample =
+                        rig.sample_animation(i, clip.duration * (step as f32 + 0.5) / 8.);
+                    let camera = rig.camera();
+                    let (mesh, _) = build_mesh(rig, &world_transforms(rig, &sample));
+                    let view = View::for_pose(rig, &sample, &mesh, camera, [320; 2]);
+                    assert_eq!(
+                        *previous.get_or_insert((view.scale, view.offset)),
+                        (view.scale, view.offset)
+                    );
+                    check(&sample, camera, Layer::Both);
+                    sample.rotations[rig.bone_index("wing.L").unwrap()][2] += 75.;
+                    check(&sample, camera, Layer::Both);
                 }
             }
         }
@@ -1014,9 +1071,23 @@ mod tests {
         let horse = rigs.iter().find(|r| r.id == "horse").unwrap();
         let skull = horse.bone_index("skull").unwrap();
         let pose = horse.sample_animation(2, 0.31);
-        let skeleton = render(horse, &pose, horse.camera(), Layer::Skeleton, None, 320);
-        let both = render(horse, &pose, horse.camera(), Layer::Both, None, 320);
-        let highlighted = render(horse, &pose, horse.camera(), Layer::Both, Some(skull), 320);
+        let skeleton = render(
+            horse,
+            &pose,
+            horse.camera(),
+            Layer::Skeleton,
+            None,
+            [320; 2],
+        );
+        let both = render(horse, &pose, horse.camera(), Layer::Both, None, [320; 2]);
+        let highlighted = render(
+            horse,
+            &pose,
+            horse.camera(),
+            Layer::Both,
+            Some(skull),
+            [320; 2],
+        );
         assert_eq!(highlighted.owners, both.owners);
         assert_ne!(highlighted.image, both.image);
         let mut hits = 0;
@@ -1053,7 +1124,14 @@ mod tests {
         };
         for (id, part) in [("horse", "hoof"), ("dog", "toe3")] {
             let rig = rigs.iter().find(|r| r.id == id).unwrap();
-            let frame = render(rig, &Pose::default(), camera, Layer::Muscles, None, 620);
+            let frame = render(
+                rig,
+                &Pose::default(),
+                camera,
+                Layer::Muscles,
+                None,
+                [620; 2],
+            );
             for leg in ["FL", "FR", "HL", "HR"] {
                 let i = rig.bone_index(&format!("{part}.{leg}")).unwrap();
                 let mut hits = frame.owners.iter().enumerate().filter(|(_, b)| **b == i);
@@ -1069,7 +1147,7 @@ mod tests {
     fn picking_finds_bones_under_cursor() {
         let rig = demo();
         let pose = Pose::for_rig(&rig);
-        let frame = render(&rig, &pose, Camera::default(), Layer::Both, None, 620);
+        let frame = render(&rig, &pose, Camera::default(), Layer::Both, None, [620; 2]);
         let mut picked = std::collections::HashSet::new();
         for y in 0..24 {
             for x in 0..24 {
@@ -1092,28 +1170,30 @@ fn anatomy_snapshot() {
         .iter()
         .filter(|r| r.id != "demo")
     {
+        if std::env::var_os("AUDIT").is_some() || rig.patagium {
+            audit_views(rig, &output);
+            for [w, h] in [[894, 414], [694, 374], [834, 502]] {
+                render(
+                    rig,
+                    &Pose::default(),
+                    rig.camera(),
+                    Layer::Both,
+                    None,
+                    [w, h],
+                )
+                .image
+                .save(output.join(format!("{}-{w}x{h}.png", rig.id)))
+                .unwrap();
+            }
+        }
         let mut canvas = image::RgbaImage::new(1240, 620);
         for (j, layer) in [Layer::Skeleton, Layer::Muscles].into_iter().enumerate() {
             let now = std::time::Instant::now();
-            let img = render(rig, &Pose::default(), rig.camera(), layer, None, 620).image;
+            let img = render(rig, &Pose::default(), rig.camera(), layer, None, [620; 2]).image;
             println!("{} {:?} {:?}", rig.id, layer, now.elapsed());
             image::imageops::replace(&mut canvas, &img, j as i64 * 620, 0);
         }
         canvas.save(output.join(format!("{}.png", rig.id))).unwrap();
-        if matches!(rig.id.as_str(), "dragon" | "wyvern") {
-            let pose = Pose::default();
-            let world = world_transforms(rig, &pose);
-            let (tris, _) = build_mesh(rig, &world);
-            let view = View::for_pose(rig, &pose, &tris, rig.camera(), 1024);
-            let skull = rig.bone_index("skull").unwrap();
-            let p = view.project(world[skull].p.add(Vec3(0., 0.5, 0.)));
-            let big = render(rig, &pose, rig.camera(), Layer::Skeleton, None, 1024).image;
-            let x0 = (p.0 as i32 - 220).clamp(0, 1024 - 440) as u32;
-            let y0 = (p.1 as i32 - 160).clamp(0, 1024 - 320) as u32;
-            let crop = image::imageops::crop_imm(&big, x0, y0, 440, 320).to_image();
-            crop.save(output.join(format!("{}-head.png", rig.id)))
-                .unwrap();
-        }
         if std::env::var("CLIPS").is_ok() {
             let mut sheet = image::RgbaImage::new(1280, 320 * rig.animations.len() as u32);
             for (i, clip) in rig.animations.iter().enumerate() {
@@ -1124,7 +1204,7 @@ fn anatomy_snapshot() {
                         rig.camera(),
                         Layer::Both,
                         None,
-                        320,
+                        [320; 2],
                     )
                     .image;
                     image::imageops::replace(&mut sheet, &img, k * 320, i as i64 * 320);
@@ -1134,5 +1214,133 @@ fn anatomy_snapshot() {
                 .save(output.join(format!("{}clips.png", rig.id)))
                 .unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+fn audit_views(rig: &Rig, output: &Path) {
+    let world = world_transforms(rig, &Pose::default());
+    let (tris, split) = build_mesh(rig, &world);
+    let mut views = vec![
+        ("side", 90., 0., ""),
+        ("front", 0., 0., ""),
+        ("top", 90., 90., ""),
+        ("head", 78., 12., "skull"),
+        ("head-side", 90., 0., "skull"),
+        ("head-front", 0., 0., "skull"),
+        ("head-top", 90., 90., "skull"),
+    ];
+    if rig.id == "snake" {
+        views.extend([
+            ("tail", 90., 55., "v9"),
+            ("ribs", 50., 10., "v60"),
+            ("jaw", 10., -50., "jaw.L"),
+        ]);
+    } else {
+        views.extend([
+            ("pelvis", 125., 32., "ilium.L"),
+            (
+                "tail",
+                76.,
+                8.,
+                if rig.patagium { "tail14" } else { "tail9" },
+            ),
+        ]);
+        if rig.patagium {
+            views.extend([
+                ("foot", 45., 18., "hindtoe1.L"),
+                ("wing", 50., 33., "girdle.L"),
+                ("wrist", 90., 40., "carpus.L"),
+            ]);
+        } else {
+            views.extend([
+                ("foot", 74., 5., "pastern.FL"),
+                ("elbow", 67., 5., "radius.FL"),
+                (
+                    "paw",
+                    10.,
+                    35.,
+                    if rig.id == "dog" {
+                        "toe3.HL"
+                    } else {
+                        "pastern.HL"
+                    },
+                ),
+                ("knee", 97., 12., "tibia.HL"),
+                ("hock", 52., 16., "calcaneus.L"),
+            ]);
+        }
+    }
+    for (name, yaw, pitch, mut focus) in views {
+        if name != "head" && std::env::var_os("AUDIT").is_none() {
+            continue;
+        }
+        if rig.id == "dog" && name == "foot" {
+            focus = "toe3.FL";
+        }
+        let size = if focus.is_empty() {
+            900
+        } else if rig.patagium && focus == "skull" {
+            720
+        } else {
+            460
+        };
+        let mut view = View::fit(
+            tris.iter().flat_map(|t| t.p.iter()),
+            Camera {
+                yaw,
+                pitch,
+                zoom: 1.,
+            },
+            [size; 2],
+        );
+        if !focus.is_empty() {
+            let i = rig.bone_index(focus).unwrap();
+            let b = &rig.bones[i];
+            let center = if focus == "skull" {
+                xf_point(
+                    world[i],
+                    Vec3(
+                        0.,
+                        b.length * if rig.patagium { 0.32 } else { 0.43 },
+                        if rig.id == "horse" { 0.21 } else { 0. },
+                    ),
+                )
+            } else {
+                xf_point(world[i], Vec3(0., b.length * 0.5, 0.))
+            };
+            let span = match name {
+                n if n.starts_with("head") => 1.8 * b.length,
+                "jaw" => 0.18,
+                "ribs" => 0.22,
+                "wing" => 1.5,
+                "wrist" => 0.9,
+                "tail" => {
+                    if rig.id == "snake" {
+                        0.35
+                    } else if rig.patagium {
+                        2.7
+                    } else {
+                        0.75
+                    }
+                }
+                "foot" if rig.patagium => 0.95,
+                "foot" | "paw" => b.length * 3.,
+                "pelvis" => b.length * 2.7,
+                "hock" => b.radius * 15.,
+                _ => b.length * 1.7,
+            };
+            view.scale = size as f32 / span;
+            view.offset = Vec3::default();
+            let p = view.project(center);
+            view.offset = Vec3(size as f32 * 0.5 - p.0, size as f32 * 0.5 - p.1, 0.);
+        }
+        let mut pair = image::RgbaImage::new(size * 2, size);
+        for (j, layer) in [Layer::Skeleton, Layer::Both].into_iter().enumerate() {
+            let frame = rasterize(rig, &tris, split, &view, layer, None, [size; 2]);
+            image::imageops::replace(&mut pair, &frame.image, (j as u32 * size).into(), 0);
+        }
+        pair.save(output.join(format!("{}-{name}.png", rig.id)))
+            .unwrap();
     }
 }
