@@ -113,6 +113,7 @@ impl Head {
 const IVORY: [f32; 3] = [0.96, 0.88, 0.72];
 pub(super) const ACCENT: [f32; 3] = [0.42, 1., 0.87];
 const TENDON: [f32; 3] = [0.96, 0.81, 0.68];
+const PAD: [f32; 3] = [0.48, 0.29, 0.25];
 const CARTILAGE: [f32; 3] = [0.72, 0.83, 0.83];
 const REDS: [[f32; 3]; 4] = [
     [0.86, 0.29, 0.21],
@@ -297,16 +298,28 @@ impl Surface<'_> {
                 [0.95, 0.57, 0.88, 0.],
                 [1., 0., 0., 0.],
             ],
-            Hoof => &[
-                [-0.84, 0., 0., 0.57],
-                [-0.56, 1.16, 0.54, 0.48],
-                [-0.17, 1.44, 0.96, 0.24],
-                [0.14, 1.57, 1.08, 0.12],
-                [0.52, 1.49, 0.82, 0.21],
-                [0.91, 1.08, 0.51, 0.38],
-                [1.13, 0.51, 0.23, 0.55],
-                [1.17, 0., 0., 0.56],
-            ],
+            Hoof => {
+                // У копытной кости ось наклонена на 15° к подошве. Сечения идут
+                // от плоской подошвы через опорный край к венчику.
+                let base = xf_mul(xf, rot_x(-105.), Vec3::default());
+                self.sweep(
+                    base,
+                    &[
+                        (Vec3(0., -0.831 * l, 0.15 * l), 0., 0.),
+                        (Vec3(0., -0.8305 * l, 0.15 * l), 1.09 * r, 0.76 * l),
+                        (Vec3(0., -0.83 * l, 0.15 * l), 1.36 * r, 0.96 * l),
+                        (Vec3(0., -0.826 * l, 0.15 * l), 1.49 * r, 1.06 * l),
+                        (Vec3(0., -0.71 * l, 0.15 * l), 1.51 * r, 1.08 * l),
+                        (Vec3(0., -0.24 * l, 0.10 * l), 1.31 * r, 0.89 * l),
+                        (Vec3(0., 0.13 * l, 0.), 1.14 * r, 0.68 * l),
+                        (Vec3(0., 0.27 * l, 0.), 0.94 * r, 0.53 * l),
+                        (Vec3(0., 0.31 * l, 0.), 0., 0.),
+                    ],
+                    16,
+                    false,
+                );
+                return;
+            }
             Keel => &[
                 [0., 0., 0., 0.],
                 [0.12, 1.35, 1.35, 0.],
@@ -481,7 +494,9 @@ pub(super) fn build_mesh(rig: &Rig, world: &[Xf]) -> (Vec<Tri>, usize) {
                 Surface {
                     tris: &mut tris,
                     bone: i,
-                    color: if m.tendon {
+                    color: if m.pad {
+                        PAD
+                    } else if m.tendon {
                         TENDON
                     } else {
                         [0.69, 0.215, 0.17]
@@ -494,7 +509,7 @@ pub(super) fn build_mesh(rig: &Rig, world: &[Xf]) -> (Vec<Tri>, usize) {
                     },
                     &sections,
                     16,
-                    true,
+                    !m.pad,
                     &bindings,
                 );
             }
@@ -646,39 +661,128 @@ fn wing_membrane(tris: &mut Vec<Tri>, rig: &Rig, world: &[Xf], side: &str) -> Op
 fn weight_bearing_surfaces_clear_the_ground() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
     let rigs = load_rigs(&dir);
-    for (id, part) in [("horse", "hoof"), ("dog", "toe3")] {
+    for id in ["horse", "dog"] {
         let rig = rigs.iter().find(|r| r.id == id).unwrap();
-        let feet =
-            ["FL", "FR", "HL", "HR"].map(|leg| rig.bone_index(&format!("{part}.{leg}")).unwrap());
-        for name in ["walk", "trot"] {
+        let mut contacts = vec![0; rig.bones.len()];
+        for leg in ["HL", "FL", "HR", "FR"] {
+            if id == "horse" {
+                contacts[rig.bone_index(&format!("hoof.{leg}")).unwrap()] = 1;
+            } else {
+                for digit in 2..=5 {
+                    // Основная подушечка лапы также привязана к третьему пальцу.
+                    contacts[rig.bone_index(&format!("toe{digit}.{leg}")).unwrap()] =
+                        if digit == 3 { 2 } else { 1 };
+                }
+            }
+        }
+        for (name, stance, starts) in GAITS {
             let i = rig.animations.iter().position(|a| a.id == name).unwrap();
-            let mut ranges = [[f32::INFINITY, f32::NEG_INFINITY]; 4];
-            for step in 0..16 {
-                let pose = rig.sample_animation(i, rig.animations[i].duration * step as f32 / 16.);
+            for step in 0..64 {
+                let pose = rig.sample_animation(i, rig.animations[i].duration * step as f32 / 64.);
                 let (tris, split) = build_mesh(rig, &world_transforms(rig, &pose));
-                let layer = if id == "dog" {
-                    &tris[split..]
-                } else {
+                let mut checked = vec![0; rig.bones.len()];
+                for t in &tris {
+                    assert!(
+                        t.p.iter().all(|p| p.1 >= -0.001),
+                        "{id} {name} {} {step}: {:?}",
+                        rig.bones[t.bone].id,
+                        t.p
+                    );
+                }
+                let layer = if id == "horse" {
                     &tris[..split]
+                } else {
+                    &tris[split..]
                 };
-                for (foot, range) in feet.into_iter().zip(&mut ranges) {
-                    let floor = layer
+                for surface in layer.chunk_by(|a, b| a.bone == b.bone && a.c == b.c) {
+                    let t = &surface[0];
+                    let bone = &rig.bones[t.bone];
+                    if bone.shape != Shape::Hoof && t.c != PAD {
+                        continue;
+                    }
+                    checked[t.bone] += 1;
+                    let leg = ["HL", "FL", "HR", "FR"]
                         .iter()
-                        .filter(|t| t.bone == foot)
+                        .position(|leg| bone.id.ends_with(leg))
+                        .unwrap();
+                    let phase = (step + 64 - starts[leg] * 2) % 64;
+                    let y = surface
+                        .iter()
                         .flat_map(|t| t.p)
                         .map(|p| p.1)
                         .fold(f32::INFINITY, f32::min);
+                    if phase <= 2 * stance {
+                        assert!(y < 0.003, "{id} {name} {} {step}: {y}", bone.id);
+                    } else if phase == 32 + stance {
+                        assert!(y > 0.02, "{id} {name} {} {step}: {y}", bone.id);
+                    }
+                }
+                assert_eq!(checked, contacts);
+            }
+        }
+    }
+}
+
+#[test]
+fn planted_hoof_has_a_broad_flat_rim() {
+    let rigs = load_rigs(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy"));
+    let rig = rigs.iter().find(|r| r.id == "horse").unwrap();
+    let (tris, split) = build_mesh(rig, &world_transforms(rig, &Pose::default()));
+    for (i, b) in rig
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.shape == Shape::Hoof)
+    {
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for p in tris[..split]
+            .iter()
+            .filter(|t| t.bone == i)
+            .flat_map(|t| t.p)
+            .filter(|p| p.1.abs() < 0.001)
+        {
+            for (k, x) in [p.0, p.2].into_iter().enumerate() {
+                min[k] = min[k].min(x);
+                max[k] = max[k].max(x);
+            }
+        }
+        assert!(max[0] - min[0] > 0.1 && max[1] - min[1] > 0.12, "{}", b.id);
+    }
+}
+
+#[test]
+fn snake_belly_and_tail_rest_on_the_ground_throughout_the_wave() {
+    let rigs = load_rigs(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy"));
+    let rig = rigs.iter().find(|r| r.id == "snake").unwrap();
+    let supports = ["v3", "v15", "v30", "v75", "v120"].map(|id| rig.bone_index(id).unwrap());
+    for (i, clip) in rig.animations.iter().enumerate() {
+        for step in 0..32 {
+            let pose = rig.sample_animation(i, clip.duration * step as f32 / 32.);
+            let world = world_transforms(rig, &pose);
+            let (tris, split) = build_mesh(rig, &world);
+            let mut floors = vec![f32::INFINITY; rig.bones.len()];
+            for (j, t) in tris.iter().enumerate() {
+                for p in t.p {
                     assert!(
-                        floor.is_finite() && floor >= -0.001,
-                        "{id} {name} {foot} {step}: {floor}"
+                        p.1 >= -0.001,
+                        "{} {step} {}: {}",
+                        clip.id,
+                        rig.bones[t.bone].id,
+                        p.1
                     );
-                    *range = [range[0].min(floor), range[1].max(floor)];
+                    if j >= split {
+                        floors[t.bone] = floors[t.bone].min(p.1);
+                    }
                 }
             }
-            for [low, high] in ranges {
+            for b in supports {
                 assert!(
-                    low < 0.008 && high - low > 0.02,
-                    "{id} {name} {low}..{high}"
+                    floors[b] < 0.004,
+                    "{} {step} {}: {}",
+                    clip.id,
+                    rig.bones[b].id,
+                    floors[b]
                 );
             }
         }
@@ -706,6 +810,14 @@ fn flight_keeps_the_forearm_and_leading_membrane_attached() {
                 let tip = |i: usize| xf_point(world[i], Vec3(0., rig.bones[i].length, 0.));
                 let wrist = tip(index("radius"));
                 assert!(tip(index("ulna")).sub(wrist).len() < 1e-4);
+                let base = index("metacarpal1");
+                let finger = index("digit1_0");
+                let claw = index("thumb");
+                assert!(world[base].p.sub(wrist).len() < 1e-4);
+                assert!(world[finger].p.sub(tip(base)).len() < 1e-4);
+                assert!(world[claw].p.sub(tip(finger)).len() < 1e-4);
+                let reach = tip(claw).sub(wrist).len();
+                assert!((0.18..0.27).contains(&reach), "{id} {side} {step}: {reach}");
                 let mut previous = None::<Vec3>;
                 for finger in 2..=5 {
                     let ray = tip(index(&format!("digit{finger}_2"))).sub(wrist);

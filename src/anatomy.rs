@@ -84,6 +84,8 @@ pub struct Muscle {
     #[serde(default)]
     tendon: bool,
     #[serde(default)]
+    pad: bool,
+    #[serde(default)]
     pub rest: [f32; 3],
 }
 
@@ -693,6 +695,11 @@ pub fn load_rigs(dir: &Path) -> Vec<Rig> {
     rigs
 }
 
+// Время опоры в 32-х долях цикла и начало контакта для ЗЛ, ПЛ, ЗП, ПП.
+#[cfg(test)]
+const GAITS: [(&str, usize, [usize; 4]); 2] =
+    [("walk", 20, [0, 8, 16, 24]), ("trot", 14, [0, 16, 16, 0])];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,10 +840,7 @@ mod tests {
         let rigs = load_rigs(&dir);
         for (id, foot) in [("horse", "hoof"), ("dog", "toe3")] {
             let rig = rigs.iter().find(|r| r.id == id).unwrap();
-            // Начало контакта в долях цикла (32 интервала), порядок ЗЛ, ПЛ, ЗП, ПП.
-            for (name, stance, starts) in
-                [("walk", 20, [0, 8, 16, 24]), ("trot", 14, [0, 16, 16, 0])]
-            {
+            for (name, stance, starts) in GAITS {
                 let i = rig.animations.iter().position(|a| a.id == name).unwrap();
                 for (limb, start) in ["HL", "FL", "HR", "FR"].into_iter().zip(starts) {
                     let j = rig.bone_index(&format!("{foot}.{limb}")).unwrap();
@@ -974,6 +978,28 @@ mod tests {
                 .into_rgba8(),
             both.image
         );
+    }
+
+    #[test]
+    fn hoof_and_paw_surfaces_are_visible_and_pickable_from_below() {
+        let rigs = load_rigs(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy"));
+        let camera = Camera {
+            yaw: 0.,
+            pitch: -85.,
+            zoom: 1.,
+        };
+        for (id, part) in [("horse", "hoof"), ("dog", "toe3")] {
+            let rig = rigs.iter().find(|r| r.id == id).unwrap();
+            let frame = render(rig, &Pose::default(), camera, Layer::Muscles, None, 620);
+            for leg in ["FL", "FR", "HL", "HR"] {
+                let i = rig.bone_index(&format!("{part}.{leg}")).unwrap();
+                let mut hits = frame.owners.iter().enumerate().filter(|(_, b)| **b == i);
+                let (p, _) = hits.next().expect("опорная поверхность видна снизу");
+                assert!(hits.count() > 10, "{id} {leg}");
+                let xy = |v: usize| (v as f32 + 0.5) / 620.;
+                assert_eq!(frame.pick(xy(p % 620), xy(p / 620)), Some(i));
+            }
+        }
     }
 
     #[test]
