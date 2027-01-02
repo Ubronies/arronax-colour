@@ -391,6 +391,7 @@ impl Xf {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Tri {
     p: [Vec3; 3],
     n: [Vec3; 3],
@@ -1015,8 +1016,8 @@ mod tests {
             let rig = rigs.iter().find(|r| r.id == id).unwrap();
             let head = rig.head_mesh.as_ref().unwrap();
             assert!(
-                head.colors.iter().any(|c| *c == [0.11, 0.08, 0.065]),
-                "{id}: нет тёмных глазниц/ноздрей"
+                head.colors.iter().any(|c| c[0] < 0.25),
+                "{id}: нет глубины глазниц/ноздрей"
             );
             let check = |pose: &Pose, camera: Camera, layer| {
                 let frame = render(rig, pose, camera, layer, None, [320; 2]);
@@ -1221,6 +1222,75 @@ fn anatomy_snapshot() {
 fn audit_views(rig: &Rig, output: &Path) {
     let world = world_transforms(rig, &Pose::default());
     let (tris, split) = build_mesh(rig, &world);
+    // Изолированные проекции без перекрытия хвостом, ногами и крыльями.
+    let pelvis: Vec<_> = tris[..split]
+        .iter()
+        .filter(|t| {
+            let id = rig.bones[t.bone].id.as_str();
+            if rig.id == "snake" {
+                return id
+                    .trim_start_matches("rib")
+                    .trim_start_matches('v')
+                    .split('.')
+                    .next()
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| (23..=35).contains(&n));
+            }
+            matches!(
+                id.split('.').next().unwrap(),
+                "sacrum" | "ilium" | "ischium" | "pubis" | "archPelvis" | "ramus" | "symphysis"
+            )
+        })
+        .cloned()
+        .collect();
+    for (name, yaw, pitch) in [("side", 90., 0.), ("bottom", 0., -90.), ("rear", 180., 0.)] {
+        let cam = Camera {
+            yaw,
+            pitch,
+            zoom: 1.,
+        };
+        let view = View::fit(pelvis.iter().flat_map(|t| t.p.iter()), cam, [720; 2]);
+        rasterize(
+            rig,
+            &pelvis,
+            pelvis.len(),
+            &view,
+            Layer::Skeleton,
+            None,
+            [720; 2],
+        )
+        .image
+        .save(output.join(format!("{}-pelvis-{name}.png", rig.id)))
+        .unwrap();
+    }
+    if rig.patagium {
+        let i = rig
+            .animations
+            .iter()
+            .position(|a| a.id == "flight")
+            .unwrap();
+        let mut sheet = image::RgbaImage::new(1920, 4 * 360);
+        for k in 0..8 {
+            let pose = rig.sample_animation(i, rig.animations[i].duration * k as f32 / 8.);
+            for (j, pitch) in [8., 76.].into_iter().enumerate() {
+                let cam = Camera {
+                    yaw: 0.,
+                    pitch,
+                    zoom: 1.,
+                };
+                let frame = render(rig, &pose, cam, Layer::Both, None, [480, 360]);
+                image::imageops::replace(
+                    &mut sheet,
+                    &frame.image,
+                    480 * (k % 4),
+                    360 * (k / 4 + 2 * j as i64),
+                );
+            }
+        }
+        sheet
+            .save(output.join(format!("{}-flight.png", rig.id)))
+            .unwrap();
+    }
     let mut views = vec![
         ("side", 90., 0., ""),
         ("front", 0., 0., ""),
@@ -1229,6 +1299,7 @@ fn audit_views(rig: &Rig, output: &Path) {
         ("head-side", 90., 0., "skull"),
         ("head-front", 0., 0., "skull"),
         ("head-top", 90., 90., "skull"),
+        ("head-palate", 90., -73., "skull"),
     ];
     if rig.id == "snake" {
         views.extend([
@@ -1272,7 +1343,7 @@ fn audit_views(rig: &Rig, output: &Path) {
         }
     }
     for (name, yaw, pitch, mut focus) in views {
-        if name != "head" && std::env::var_os("AUDIT").is_none() {
+        if !(rig.patagium && name.starts_with("head")) && std::env::var_os("AUDIT").is_none() {
             continue;
         }
         if rig.id == "dog" && name == "foot" {
@@ -1281,7 +1352,7 @@ fn audit_views(rig: &Rig, output: &Path) {
         let size = if focus.is_empty() {
             900
         } else if rig.patagium && focus == "skull" {
-            720
+            960
         } else {
             460
         };
@@ -1334,6 +1405,40 @@ fn audit_views(rig: &Rig, output: &Path) {
             view.offset = Vec3::default();
             let p = view.project(center);
             view.offset = Vec3(size as f32 * 0.5 - p.0, size as f32 * 0.5 - p.1, 0.);
+        }
+        if rig.patagium && focus == "skull" {
+            let skull: Vec<_> = tris[..split]
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        rig.bones[t.bone].id.split('.').next().unwrap(),
+                        "skull" | "jaw" | "horn" | "fang"
+                    )
+                })
+                .cloned()
+                .collect();
+            let cam = Camera {
+                yaw,
+                pitch,
+                zoom: 1.,
+            };
+            let view = View::fit(skull.iter().flat_map(|t| t.p.iter()), cam, [size; 2]);
+            rasterize(
+                rig,
+                &skull,
+                skull.len(),
+                &view,
+                Layer::Skeleton,
+                None,
+                [size; 2],
+            )
+            .image
+            .save(output.join(format!(
+                "{}-skull-{}.png",
+                rig.id,
+                name.strip_prefix("head-").unwrap_or("oblique")
+            )))
+            .unwrap();
         }
         let mut pair = image::RgbaImage::new(size * 2, size);
         for (j, layer) in [Layer::Skeleton, Layer::Both].into_iter().enumerate() {

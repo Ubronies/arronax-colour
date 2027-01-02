@@ -114,7 +114,11 @@ fn anatomical_landmarks_and_labels_match_the_pose() {
             assert!(at(femur).1 > at(tibia).1 && at(tibia).1 > at(foot).1);
             if rig.patagium {
                 assert!(end("girdle.").sub(at("wing.")).len() < 0.0001);
-                assert!(end("coracoid.").sub(pos("keel")).len() < 0.27);
+                let keel = w[index("keel")].local(end("coracoid."));
+                assert!(
+                    keel.0.hypot(keel.2) < 0.065
+                        && (0.0..rig.bones[index("keel")].length).contains(&keel.1)
+                );
                 assert!(at("girdle.").2 < at("wing.").2 - 0.25);
             } else {
                 assert!(at("scapula.F").2 < at("humerus.F").2);
@@ -163,11 +167,11 @@ fn anatomical_landmarks_and_labels_match_the_pose() {
 
 // Пересечение ребра с треугольником, включая узкую суставную щель.
 // Проверяем отрисованные грани, а не только родство узлов в JSON.
-fn contact([a, b, c]: [Vec3; 3], other: [Vec3; 3], gap: f32) -> bool {
+fn contact([a, b, c]: [Vec3; 3], other: [Vec3; 3], gap: f32) -> Option<Vec3> {
     let n = b.sub(a).cross(c.sub(a));
     let tolerance = gap * n.len();
     if tolerance < 1e-12 {
-        return false;
+        return None;
     }
     let signed = other.map(|p| p.sub(a).dot(n));
     for i in 0..3 {
@@ -187,10 +191,10 @@ fn contact([a, b, c]: [Vec3; 3], other: [Vec3; 3], gap: f32) -> bool {
             .into_iter()
             .all(|(x, y)| y.sub(x).cross(p.sub(x)).dot(n) >= -tolerance * y.sub(x).len())
         {
-            return true;
+            return Some(p);
         }
     }
-    false
+    None
 }
 
 #[test]
@@ -213,15 +217,7 @@ fn skeleton_surfaces_form_connected_chains() {
             .iter()
             .map(|mesh| {
                 assert!(!mesh.is_empty());
-                let mut min = [f32::INFINITY; 3];
-                let mut max = [f32::NEG_INFINITY; 3];
-                for &Vec3(x, y, z) in mesh.iter().flatten() {
-                    for (i, p) in [x, y, z].into_iter().enumerate() {
-                        min[i] = min[i].min(p);
-                        max[i] = max[i].max(p);
-                    }
-                }
-                (min, max)
+                Bounds::of(mesh.iter().flatten().copied())
             })
             .collect();
         for (i, b) in rig.bones.iter().enumerate() {
@@ -229,15 +225,13 @@ fn skeleton_surfaces_form_connected_chains() {
                 if component[i] == component[j] {
                     continue;
                 }
-                let (a, bounds_i) = bounds[i];
-                let (c, bounds_j) = bounds[j];
-                if (0..3).any(|k| a[k] > bounds_j[k] + gap || c[k] > bounds_i[k] + gap) {
+                if !bounds[i].overlaps(bounds[j], gap) {
                     continue;
                 }
                 let touches = faces[i].iter().any(|&u| {
                     faces[j]
                         .iter()
-                        .any(|&v| contact(u, v, gap) || contact(v, u, gap))
+                        .any(|&v| contact(u, v, gap).is_some() || contact(v, u, gap).is_some())
                 });
                 if touches {
                     let old = component[i];
@@ -335,4 +329,320 @@ fn picking_while_resizing_excludes_the_bars_around_the_previous_frame() {
     assert_eq!(frame.pick_viewport(0.25, 0.125, [400, 400]), None);
     assert_eq!(frame.pick_viewport(0.375, 0.25, [800, 200]), Some(5050));
     assert_eq!(frame.pick_viewport(0.125, 0.25, [800, 200]), None);
+}
+#[derive(Clone, Copy)]
+struct Bounds(Vec3, Vec3);
+
+impl Bounds {
+    fn of(points: impl Iterator<Item = Vec3>) -> Self {
+        let mut lo = Vec3(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut hi = lo.mul(-1.);
+        for p in points {
+            lo = Vec3(lo.0.min(p.0), lo.1.min(p.1), lo.2.min(p.2));
+            hi = Vec3(hi.0.max(p.0), hi.1.max(p.1), hi.2.max(p.2));
+        }
+        Self(lo, hi)
+    }
+    fn overlaps(self, b: Self, g: f32) -> bool {
+        let Self(a, c) = self;
+        let Self(b, d) = b;
+        a.0 <= d.0 + g
+            && c.0 + g >= b.0
+            && a.1 <= d.1 + g
+            && c.1 + g >= b.1
+            && a.2 <= d.2 + g
+            && c.2 + g >= b.2
+    }
+}
+
+fn is_pelvis(b: &Bone) -> bool {
+    matches!(b.shape, Shape::Ilium | Shape::Ischium)
+        || b.id.starts_with("pubis.")
+        || b.id.starts_with("archPelvis.")
+        || b.id.starts_with("ramus.")
+        || b.id == "symphysis"
+}
+
+#[test]
+fn thorax_wings_and_pelvis_clear_unrelated_bones() {
+    for mut rig in models() {
+        rig.muscles.clear();
+        // Близость плеча к рёбрам проверяем на самих гранях, включая
+        // гребень лопатки, суставные концы и подвижный рёберный хрящ.
+        let rib = |b: &Bone| matches!(b.shape, Shape::Rib | Shape::FreeRib | Shape::Cartilage);
+        let axial = |b: &Bone| {
+            matches!(
+                b.shape,
+                Shape::Vertebra | Shape::Caudal | Shape::Sacrum | Shape::Spine
+            )
+        };
+        let shoulder = |b: &Bone| {
+            matches!(b.shape, Shape::Blade | Shape::Humerus)
+                || b.id.starts_with("wing.")
+                || b.id.starts_with("coracoid.")
+        };
+        let wing = |b: &Bone| {
+            rig.patagium
+                && (b.id.starts_with("digit")
+                    || b.id.starts_with("radius.")
+                    || b.id.starts_with("ulna.")
+                    || b.id.starts_with("wing."))
+        };
+        let mut pairs = Vec::new();
+        for (i, b) in rig.bones.iter().enumerate() {
+            for (j, a) in rig.bones[..i].iter().enumerate() {
+                if b.parent.as_ref() == Some(&a.id) {
+                    continue;
+                }
+                let check = |u: &Bone, v: &Bone| {
+                    (rib(u)
+                        && !matches!(v.shape, Shape::Sternum | Shape::Keel)
+                        && !axial(v)
+                        && !rib(v))
+                        || (rib(u)
+                            && rib(v)
+                            && u.shape != Shape::Cartilage
+                            && v.shape != Shape::Cartilage
+                            && u.parent != v.parent)
+                        || (rig.id == "snake" && rib(u) && axial(v))
+                        || (is_pelvis(u)
+                            && (axial(v)
+                                || rib(v)
+                                || (is_pelvis(v)
+                                    && v.id.ends_with(".R")
+                                    && u.id.ends_with(".L")
+                                    && !v.id.starts_with("pubis.")
+                                    && !v.id.starts_with("archPelvis.")
+                                    && !v.id.starts_with("ramus."))))
+                        || (shoulder(u)
+                            && (axial(v) || is_pelvis(v) || (shoulder(v) && v.parent != u.parent)))
+                        || (wing(u)
+                            && (is_pelvis(v)
+                                || axial(v)
+                                || v.id.starts_with("hind")
+                                || v.id.starts_with("front")
+                                || (wing(v) && u.id.ends_with(".L") && v.id.ends_with(".R"))))
+                        || (u.id.starts_with("fang.") && v.id == "jaw")
+                };
+                if check(a, b)
+                    || check(b, a)
+                    || (a.shape == Shape::Femur && is_pelvis(b))
+                    || (b.shape == Shape::Femur && is_pelvis(a))
+                {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        assert!(!pairs.is_empty());
+        for phase in 0..=rig.animations.len() * 32 {
+            let pose = if phase == 0 {
+                Pose::default()
+            } else {
+                let i = (phase - 1) / 32;
+                rig.sample_animation(
+                    i,
+                    rig.animations[i].duration * ((phase - 1) % 32) as f32 / 32.,
+                )
+            };
+            let w = world_transforms(&rig, &pose);
+            let (mesh, split) = build_mesh(&rig, &w);
+            let mut faces = vec![Vec::new(); rig.bones.len()];
+            for t in &mesh[..split] {
+                faces[t.bone].push((Bounds::of(t.p.into_iter()), t.p));
+            }
+            let bounds: Vec<_> = faces
+                .iter()
+                .map(|f| Bounds::of(f.iter().flat_map(|t| t.1)))
+                .collect();
+            let gap = 0.00002;
+            for &(i, j) in &pairs {
+                if !bounds[i].overlaps(bounds[j], gap) {
+                    continue;
+                }
+                let (a, b) = (&rig.bones[i], &rig.bones[j]);
+                // В контакте с тазом допускается только головка бедра в пределах чаши.
+                let hip = (is_pelvis(a) || is_pelvis(b))
+                    .then(|| {
+                        [i, j]
+                            .into_iter()
+                            .find(|&k| rig.bones[k].shape == Shape::Femur)
+                    })
+                    .flatten();
+                let intersects = faces[i].iter().any(|&(u, p)| {
+                    faces[j].iter().any(|&(v, q)| {
+                        if !u.overlaps(v, gap) {
+                            return false;
+                        }
+                        [contact(p, q, gap), contact(q, p, gap)]
+                            .into_iter()
+                            .flatten()
+                            .any(|point| {
+                                hip.is_none_or(|k| {
+                                    point.sub(w[k].p).len() > rig.bones[k].radius * 1.35
+                                })
+                            })
+                    })
+                });
+                assert!(!intersects, "{} {phase} {} {}", rig.id, a.id, b.id);
+            }
+        }
+    }
+}
+
+#[test]
+fn pelvic_ring_and_hip_pivots_follow_the_sacrum() {
+    for rig in models() {
+        if rig.id == "snake" {
+            assert!(rig
+                .bones
+                .iter()
+                .all(|b| !is_pelvis(b) && !matches!(b.shape, Shape::Sacrum | Shape::Femur)));
+            for n in 1..150 {
+                let b = &rig.bones[rig.bone_index(&format!("v{n}")).unwrap()];
+                assert_eq!(b.parent.as_deref(), Some(format!("v{}", n - 1).as_str()));
+            }
+            continue;
+        }
+        let rest = world_transforms(&rig, &Pose::default());
+        let index = |id: &str| rig.bone_index(id).unwrap();
+        let sacrum = index("sacrum");
+        let joint = index("symphysis");
+        for (i, clip) in rig.animations.iter().enumerate() {
+            for k in 0..32 {
+                let w = world_transforms(
+                    &rig,
+                    &rig.sample_animation(i, clip.duration * k as f32 / 32.),
+                );
+                let tip = |i: usize| xf_point(w[i], Vec3(0., rig.bones[i].length, 0.));
+                for (j, b) in rig.bones.iter().enumerate().filter(|(_, b)| is_pelvis(b)) {
+                    assert!(
+                        w[sacrum]
+                            .local(w[j].p)
+                            .sub(rest[sacrum].local(rest[j].p))
+                            .len()
+                            < 1e-5,
+                        "{} {}",
+                        rig.id,
+                        b.id
+                    );
+                }
+                for side in ["L", "R"] {
+                    let at = |s: &str| index(&format!("{s}{side}"));
+                    let il = at("ilium.");
+                    let seat = at("ischium.");
+                    let pubis = at("pubis.");
+                    let arc = at(if rig.patagium {
+                        "ramus."
+                    } else {
+                        "archPelvis."
+                    });
+                    let leg = at(if rig.patagium { "hind0." } else { "femur.H" });
+                    for (child, parent) in [
+                        (il, sacrum),
+                        (leg, il),
+                        (seat, il),
+                        (pubis, il),
+                        (arc, seat),
+                    ] {
+                        assert_eq!(
+                            rig.bones[child].parent.as_ref(),
+                            Some(&rig.bones[parent].id)
+                        );
+                    }
+                    assert!(w[sacrum].local(w[il].p).0.abs() > rig.bones[sacrum].radius);
+                    assert!(tip(il).sub(w[leg].p).len() < 1e-5);
+                    assert!(
+                        tip(pubis).sub(w[joint].p).len() < 1e-5
+                            && tip(arc).sub(tip(joint)).len() < 1e-5
+                    );
+                    assert!(tip(seat).2 < tip(joint).2 && tip(joint).2 < w[joint].p.2);
+                    assert!(w[joint].p.1 < tip(il).1 && tip(il).1 < w[il].p.1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flight_has_a_fast_power_stroke_and_folded_recovery() {
+    for rig in models().into_iter().filter(|r| r.patagium) {
+        let i = rig
+            .animations
+            .iter()
+            .position(|a| a.id == "flight")
+            .unwrap();
+        let clip = &rig.animations[i];
+        assert!(clip.smooth && clip.r#loop);
+        assert_eq!(clip.duration, if rig.id == "wyvern" { 1.64 } else { 1.91 });
+        assert_eq!(
+            clip.translation[0][1..],
+            clip.translation.last().unwrap()[1..]
+        );
+        for side in ["L", "R"] {
+            let index = |part: &str| rig.bone_index(&format!("{part}.{side}")).unwrap();
+            let mut angles = Vec::new();
+            let mut tips = Vec::new();
+            let mut areas = Vec::new();
+            let mut lift = Vec::new();
+            for k in 0..=128 {
+                let pose = rig.sample_animation(i, clip.duration * k as f32 / 128.);
+                let w = world_transforms(&rig, &pose);
+                let tip = |j: usize| xf_point(w[j], Vec3(0., rig.bones[j].length, 0.));
+                let shoulder = w[index("wing")].p;
+                let arm = tip(index("wing")).sub(shoulder);
+                let end = tip(index("digit2_2")).sub(shoulder);
+                angles.push((arm.1 / arm.len()).asin().to_degrees());
+                tips.push(end);
+                lift.push(shoulder.1);
+                // Сумма проекций треугольников перепонки на горизонтальную плоскость.
+                let mut membrane = Vec::new();
+                surface::wing_membrane(&mut membrane, &rig, &w, side).unwrap();
+                areas.push(
+                    membrane
+                        .iter()
+                        .map(|t| {
+                            let [a, b, c] = t.p;
+                            b.sub(a).cross(c.sub(a)).1.abs() * 0.5
+                        })
+                        .sum::<f32>(),
+                );
+                for digit in 2..=5 {
+                    let x = tip(index(&format!("digit{digit}_2"))).0;
+                    assert!(
+                        if side == "L" { x > 0. } else { x < 0. },
+                        "{} {k} {digit}",
+                        rig.id
+                    );
+                }
+            }
+            let speeds: Vec<_> = angles
+                .windows(2)
+                .map(|a| (a[1] - a[0]) * 128. / clip.duration)
+                .collect();
+            let down = -speeds.iter().copied().fold(0., f32::min);
+            let up = speeds.iter().copied().fold(0., f32::max);
+            let low = angles
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let tip_low = tips
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
+                .unwrap()
+                .0;
+            println!("{} {side} angles {:.1}..{:.1} deg, speed {down:.1}/{up:.1} deg/s, low {low}/{tip_low}, area {:.2}/{:.2}, lift {:.3}, sweep {:.3}",rig.id,angles[low],angles[0],areas[32],areas[88],lift[56]-lift[16],tips[16].2-tips[48].2);
+            assert!(angles[0] > 40. && angles[low] < -25. && (40..56).contains(&low));
+            assert!(down > 1.3 * up && (low + 2..low + 21).contains(&tip_low));
+            assert!(tips[16].2 - tips[48].2 > 0.45 && lift[56] > lift[16] + 0.12);
+            assert!(areas[32] > 1.35 * areas[88]);
+            assert!(
+                speeds.windows(2).all(|s| (s[1] - s[0]).abs() < 55.)
+                    && (speeds[0] - speeds[127]).abs() < 55.
+            );
+            assert!(tips.windows(2).all(|t| t[0].sub(t[1]).len() < 0.45));
+        }
+    }
 }

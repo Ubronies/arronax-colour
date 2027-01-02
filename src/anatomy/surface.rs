@@ -142,7 +142,6 @@ impl Head {
     }
 }
 
-const SOCKET: [f32; 3] = [0.11, 0.08, 0.065];
 const TOOTH: [f32; 3] = [0.99, 0.94, 0.82];
 
 struct FantasyHead {
@@ -315,39 +314,61 @@ impl FantasyHead {
         self.add_grid(&rings, color, jaw);
     }
 
-    // Наружная губа, скос и углублённое дно глазницы или ноздри.
-    // Ближняя к морде часть края ниже височной.
+    // Сечения от наружной стенки через костный валик до узкого канала.
+    // Дно смещено к затылку. Кромка и стенка делят вершины и нормали.
     fn socket(&mut self, center: Vec3, normal: Vec3, width: f32, height: f32, slope: f32) {
         let u = Vec3(-normal.2, 0., normal.0).norm();
         let v = u.cross(normal).norm();
-        let ring = |scale: f32, depth: f32| -> Vec<_> {
-            (0..32)
-                .map(|j| {
-                    let (s, c) = (std::f32::consts::TAU * j as f32 / 32.).sin_cos();
-                    let a = c * normal.0.signum();
-                    center
-                        .add(u.mul(width * scale * c))
-                        .add(v.mul(height * scale * (s * (1. - 0.19 * a) - slope * a)))
-                        .add(normal.mul(height * (depth - 0.18 * a * a)))
-                })
-                .collect()
-        };
-        let lip = ring(1., 0.06);
-        self.add_grid(
-            &[
-                ring(1.34, -0.95),
-                ring(1.21, -0.05),
-                ring(1.09, 0.12),
-                lip.clone(),
-            ],
-            IVORY,
-            false,
-        );
-        self.add_grid(
-            &[lip, ring(0.86, -0.14), ring(0.58, -0.24), ring(0., -0.32)],
-            SOCKET,
-            false,
-        );
+        let orbit = height > 0.1;
+        let profile = [
+            (1.32, -0.82, 1.),
+            (1.22, -0.17, 1.),
+            (1.13, 0.07, 1.),
+            (1.05, 0.13, 1.),
+            (0.99, 0.09, 0.95),
+            (0.96, 0., 0.88),
+            (0.955, -0.16, 0.77),
+            (0.91, -0.37, 0.69),
+            (0.81, -0.57, 0.62),
+            (0.67, -0.75, 0.56),
+            (0.48, -0.88, 0.50),
+            (0.32, -0.93, 0.52),
+            (0.24, -0.90, 0.62),
+            (0.19, -0.94, 0.4),
+            (0.16, -1.06, 0.26),
+            (0., -1.12, 0.18),
+        ];
+        let rings: Vec<Vec<_>> = profile
+            .iter()
+            .map(|&(scale, depth, _)| {
+                (0..40)
+                    .map(|j| {
+                        let angle = std::f32::consts::TAU * j as f32 / 40.;
+                        let (s, c) = angle.sin_cos();
+                        let a = c * normal.0.signum();
+                        let taper = 1. - scale;
+                        let uneven = 1. + 0.045 * (3. * angle).sin() - 0.034 * (4. * angle).cos();
+                        let rim = scale * (0.1 * s - 0.18 * a * a);
+                        center
+                            .add(u.mul(
+                                width * (scale * c * uneven - 0.29 * taper * normal.0.signum()),
+                            ))
+                            .add(v.mul(
+                                height * (scale * (s * (1. - 0.19 * a) - slope * a) - 0.16 * taper),
+                            ))
+                            .add(normal.mul(
+                                height * (depth + rim + 0.11 * taper * scale * (6. * angle).sin()),
+                            ))
+                    })
+                    .collect()
+            })
+            .collect();
+        let start = self.colors.len();
+        self.add_grid(&rings, IVORY, false);
+        for (band, strip) in self.colors[start..].chunks_mut(80).enumerate() {
+            let shade = profile[band].2;
+            strip.fill(IVORY.map(|v| v * if orbit { shade } else { shade * shade }));
+        }
     }
 
     // Ветви челюсти с открытым пространством под нёбом.
@@ -400,16 +421,16 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
         (-0.64, 0.089, 0.394, 0.296),
         (-0.48, 0.11, 0.408, 0.322),
         (-0.34, 0.126, 0.365, 0.32),
-        (-0.21, 0.137, 0.298, 0.30),
-        (-0.08, 0.144, 0.248, 0.265),
-        (0.08, 0.113, 0.235, 0.246),
-        (0.23, 0.075, 0.299, 0.224),
-        (0.34, 0.063, 0.316, 0.207),
-        (0.50, 0.04, 0.265, 0.189),
-        (0.64, 0.021, 0.247, 0.176),
-        (0.75, 0.007, 0.258, 0.171),
-        (0.88, -0.003, 0.245, 0.167),
-        (0.97, -0.038, 0.196, 0.139),
+        (-0.21, 0.137, 0.238, 0.30),
+        (-0.08, 0.144, 0.142, 0.265),
+        (0.08, 0.113, 0.13, 0.246),
+        (0.23, 0.075, 0.184, 0.224),
+        (0.34, 0.063, 0.131, 0.207),
+        (0.50, 0.04, 0.105, 0.189),
+        (0.64, 0.021, 0.115, 0.176),
+        (0.75, 0.007, 0.186, 0.171),
+        (0.88, -0.003, 0.151, 0.167),
+        (0.97, -0.038, 0.132, 0.139),
         (1.024, -0.066, 0.124, 0.103),
         (1.048, -0.074, 0.06, 0.063),
         (1.052, -0.075, 0., 0.),
@@ -438,7 +459,7 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
                 p(0.345, -0.056, 0.235),
                 p(0.271, -0.051, 0.368),
             ],
-            &[0.089, 0.078, 0.052, 0.044, 0.049, 0.063, 0.052],
+            &[0.072, 0.066, 0.042, 0.029, 0.032, 0.042, 0.051],
             14,
             IVORY,
             false,
@@ -459,7 +480,7 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
                 p(0.346, 0.351, -0.347),
                 p(0.231, 0.24, -0.542),
             ],
-            &[0.052, 0.069, 0.077, 0.088, 0.118, 0.097],
+            &[0.029, 0.042, 0.049, 0.063, 0.089, 0.067],
             16,
             IVORY,
             false,
@@ -521,6 +542,106 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
             IVORY,
             false,
         );
+        // Парные нёбные пластинки с продольными краями хоан.
+        h.tube(
+            &[
+                p(0.077, -0.115, -0.35),
+                p(0.129, -0.135, -0.11),
+                p(0.15, -0.134, 0.18),
+                p(0.127, -0.136, 0.42 * reach),
+                p(0.081, -0.148, 0.69 * reach),
+                p(0.038, -0.151, 0.96 * reach),
+            ],
+            &[0.036, 0.03, 0.043, 0.041, 0.047, 0.031],
+            12,
+            IVORY,
+            false,
+        );
+        // Нижняя граница предглазничного окна, слёзная кость и шов носовой кости.
+        h.tube(
+            &[
+                p(0.351, -0.074, 0.178),
+                p(0.308, 0.028, 0.213),
+                p(0.271, 0.138, 0.248),
+                p(0.199, 0.235, 0.265),
+                p(0.122, 0.292, 0.157),
+            ],
+            &[0.054, 0.047, 0.032, 0.036, 0.019],
+            14,
+            IVORY,
+            false,
+        );
+        h.tube(
+            &[
+                p(0.147, 0.269, 0.191),
+                p(0.194, 0.192, 0.366 * reach),
+                p(0.176, 0.153, 0.535 * reach),
+                p(0.14, 0.102, 0.731 * reach),
+                p(0.182, -0.042, 0.804 * reach),
+            ],
+            &[0.044, 0.038, 0.027, 0.036, 0.051],
+            14,
+            IVORY,
+            false,
+        );
+        h.socket(
+            p(0.217, 0.054, 0.471 * reach),
+            Vec3(side, 0.04, 0.12).norm(),
+            0.192 * reach,
+            0.079,
+            0.29,
+        );
+        // Задняя стенка орбиты, височный мост и затылочная линия.
+        h.tube(
+            &[
+                p(0.42, -0.102, -0.203),
+                p(0.439, 0.014, -0.245),
+                p(0.411, 0.206, -0.271),
+                p(0.341, 0.359, -0.32),
+            ],
+            &[0.056, 0.039, 0.045, 0.069],
+            14,
+            IVORY,
+            false,
+        );
+        h.tube(
+            &[
+                p(0.396, 0.077, -0.408),
+                p(0.418, 0.16, -0.581),
+                p(0.33, 0.229, -0.731),
+                p(0.177, 0.31, -0.718),
+                p(0.019, 0.395, -0.595),
+            ],
+            &[0.062, 0.043, 0.055, 0.042, 0.021],
+            14,
+            IVORY,
+            false,
+        );
+        h.tube(
+            &[
+                p(0.26, -0.133, -0.599),
+                p(0.304, 0.016, -0.739),
+                p(0.204, 0.17, -0.842),
+                p(0.078, 0.228, -0.821),
+            ],
+            &[0.044, 0.049, 0.034, 0.014],
+            12,
+            IVORY,
+            false,
+        );
+        h.tube(
+            &[
+                p(0.31, -0.344, -0.332),
+                p(0.354, -0.358, -0.198),
+                p(0.36, -0.346, 0.009),
+                p(0.329, -0.34, 0.182 * reach),
+                p(0.28, -0.376, 0.47 * reach),
+            ],
+            &[0.041, 0.052, 0.035, 0.022, 0.009],
+            12,
+            IVORY,
+            true,
+        );
         h.ramus(side, width, reach);
         h.ellipsoid(
             p(0.274, -0.155, -0.456),
@@ -560,6 +681,18 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
         {
             let base = -0.108 - 0.05 * z;
             let r = if i == 6 { 0.038 } else { 0.028 };
+            // Альвеола заглублена в край челюсти, коронка выходит из её воротника.
+            h.tube(
+                &[
+                    p(a * 0.98, base + 0.054, z * reach),
+                    p(a, base + 0.009, z * reach),
+                    p(a, base - 0.014, z * reach),
+                ],
+                &[r * 1.42, r * 1.31, r * 1.12],
+                10,
+                IVORY,
+                false,
+            );
             h.cone(
                 p(a, base, z * reach),
                 p(a * 0.96, base - len, z * reach - 0.035),
@@ -579,6 +712,19 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
             );
         }
     }
+    h.tube(
+        &[
+            Vec3(0., -0.124, -0.4),
+            Vec3(0., -0.153, -0.17),
+            Vec3(0., -0.165, 0.2),
+            Vec3(0., -0.161, 0.54 * reach),
+            Vec3(0., -0.164, 0.94 * reach),
+        ],
+        &[0.045, 0.025, 0.018, 0.029, 0.036],
+        12,
+        IVORY,
+        false,
+    );
     if wyvern {
         // Высокий тонкий теменной парус с опорой вдоль всей коробки.
         h.loft_z(
@@ -736,6 +882,21 @@ impl Surface<'_> {
             );
             return;
         }
+        if bone.id.starts_with("horn.") {
+            // Надглазничный рог с расширенным основанием и поперечными гребнями.
+            let sections = std::array::from_fn::<_, 29, _>(|i| {
+                let t = i as f32 / 28.;
+                let ridge = if i < 20 && i % 3 == 1 { 0.095 } else { 0. };
+                let w = r * (1. - t).powf(0.74) * (1.26 + ridge);
+                (
+                    Vec3(0., l * t, -r * 2.1 * t * (1. - t)),
+                    w,
+                    w * (1.12 - t * 0.2),
+                )
+            });
+            self.sweep(xf, &sections, 16, false);
+            return;
+        }
         if bone.curve.is_some() || insertion.is_some() {
             let [a, b] = bone.curve.unwrap_or([[0., l / 3., -r], [0., l * 0.67, -r]]);
             let end = insertion.unwrap_or(Vec3(0., l, 0.));
@@ -855,8 +1016,8 @@ impl Surface<'_> {
                 [0.3, 1.54, 1.51, 0.],
                 [0.47, 0.89, 1.08, 0.06],
                 [0.68, 0.54, 0.8, 0.15],
-                [0.93, 0.96, 1.08, 0.],
-                [1.08, 0., 0., 0.],
+                [0.81, 0.49, 0.91, 0.],
+                [0.98, 0., 0., 0.],
             ],
             Sacrum => &[
                 [0., 0., 0., 0.],
@@ -944,6 +1105,20 @@ impl Surface<'_> {
         for (out, &[t, w, h, d]) in sections.iter_mut().zip(profile) {
             *out = (Vec3(0., t * l, d * r), w.max(0.005) * r, h.max(0.005) * r);
         }
+        let side = if bone.id.ends_with('L') { 1. } else { -1. };
+        if bone.shape == Femur {
+            // Вертел и диафиз латеральнее головки. Шейка сходит к оси колена.
+            for (p, w, h) in sections.iter_mut().take(6) {
+                p.0 = side * r * (1. - p.1 / l / 0.6).max(0.) * 0.85;
+                *w *= 0.84;
+                *h *= 0.84;
+            }
+        }
+        if bone.shape == Ilium {
+            for (p, _, _) in sections.iter_mut().take(profile.len()) {
+                p.0 = -side * r * 0.65 * (p.1 / l).powi(2);
+            }
+        }
         self.sweep(xf, &sections[..profile.len()], 10, false);
         // Парные мыщелки формируют блок сустава. На бедре снаружи
         // выступает большой вертел, с внутренней стороны — головка.
@@ -964,8 +1139,22 @@ impl Surface<'_> {
                 );
                 if bone.shape == Femur {
                     let outer = (sign > 0.) == bone.id.ends_with('L');
-                    let x = x * if outer { 2. } else { 1.43 };
-                    let h = if outer { 1.28 * r } else { 0.89 * r };
+                    if !outer {
+                        let head = [
+                            (-0.8, 0.),
+                            (-0.68, 0.4),
+                            (-0.4, 0.68),
+                            (0., 0.8),
+                            (0.4, 0.68),
+                            (0.68, 0.4),
+                            (0.8, 0.),
+                        ]
+                        .map(|(y, w)| (Vec3(0., y * r, 0.), w * r, w * r));
+                        self.sweep(xf, &head, 16, false);
+                        continue;
+                    }
+                    let x = x * 2.35;
+                    let h = 1.28 * r;
                     self.sweep(
                         xf,
                         &[
@@ -1101,6 +1290,35 @@ pub(super) fn build_mesh(rig: &Rig, world: &[Xf]) -> (Vec<Tri>, usize) {
             color,
         }
         .bone(world[i], bone, insertion);
+        // Край вертлужной впадины открывается наружу вдоль поперечной
+        // оси крестца. Центр совпадает с шарниром бедра, даже при взмахе.
+        if bone.shape == Shape::Ilium {
+            let side = if bone.id.ends_with('L') { 1. } else { -1. };
+            let r = bone.radius;
+            let cup = Xf {
+                p: xf_point(world[i], Vec3(0., bone.length, 0.)),
+                r: mat_mul(world[0].r, rot_z(-90. * side)),
+            };
+            let sections = [
+                (-1.12, 0.),
+                (-0.88, 0.79),
+                (-0.55, 1.04),
+                (-0.18, 1.14),
+                (0.03, 1.06),
+                (0.08, 0.91),
+                (-0.12, 0.82),
+                (-0.43, 0.72),
+                (-0.68, 0.45),
+                (-0.79, 0.),
+            ]
+            .map(|(x, w)| (Vec3(0., x * r, 0.), w * r, w * r * 0.94));
+            Surface {
+                tris: &mut tris,
+                bone: i,
+                color,
+            }
+            .sweep(cup, &sections, 16, false);
+        }
     }
     if let Some(head) = &rig.head_mesh {
         let points: Vec<_> = head
@@ -1203,7 +1421,12 @@ pub(super) fn build_mesh(rig: &Rig, world: &[Xf]) -> (Vec<Tri>, usize) {
 }
 
 // Перепонка натянута между фалангами. Задний край провисает между кончиками пальцев.
-fn wing_membrane(tris: &mut Vec<Tri>, rig: &Rig, world: &[Xf], side: &str) -> Option<()> {
+pub(super) fn wing_membrane(
+    tris: &mut Vec<Tri>,
+    rig: &Rig,
+    world: &[Xf],
+    side: &str,
+) -> Option<()> {
     let wrist = rig.bone_index(&format!("radius.{side}"))?;
     let elbow = world[wrist].p;
     let arm = rig.bone_index(&format!("wing.{side}"))?;
@@ -1575,6 +1798,54 @@ fn cheek_muscles_cover_the_jaw_in_both_profiles() {
             };
             assert!(total > 0 && visible, "{} {yaw} {covered}/{total}", rig.id);
         }
+    }
+}
+
+#[test]
+fn fantasy_orbits_are_recessed_and_teeth_are_bound_to_each_jaw() {
+    for kind in ["dragon", "wyvern"] {
+        let h = build_fantasy_head(kind);
+        // В каждой воронке один непрерывный участок затенённой стенки.
+        let mut cavities = 0;
+        let mut orbits = 0;
+        let mut teeth = [0, 0];
+        let mut first = 0;
+        for strip in h
+            .colors
+            .chunk_by(|a, b| (*a == IVORY) == (*b == IVORY) && (*a == TOOTH) == (*b == TOOTH))
+        {
+            let faces = &h.faces[first..first + strip.len()];
+            first += strip.len();
+            if strip[0] == IVORY {
+                continue;
+            }
+            if strip[0] == TOOTH {
+                for tooth in faces.chunk_by(|a, b| h.jaw[a[0]] == h.jaw[b[0]]) {
+                    let owner = h.jaw[tooth[0][0]];
+                    assert!(tooth.iter().flatten().all(|&j| h.jaw[j] == owner));
+                    teeth[usize::from(owner)] += 1;
+                }
+                continue;
+            }
+            cavities += 1;
+            assert!(faces.iter().flatten().all(|&j| !h.jaw[j]));
+            assert!(strip[0][0] > 0.75 && strip.last().unwrap()[0] < 0.25);
+            let floor = h.points[faces.last().unwrap()[2]];
+            // Глубина от центра наклонённого края, а не от одной его вершины.
+            let rim = faces[..80]
+                .iter()
+                .step_by(2)
+                .fold(Vec3::default(), |sum, t| sum.add(h.points[t[0]]))
+                .mul(1. / 40.);
+            if floor.2.abs() < 0.2 {
+                orbits += 1;
+                assert!(
+                    rim.0.abs() - floor.0.abs() > 0.13,
+                    "{kind} {rim:?} {floor:?}"
+                );
+            }
+        }
+        assert_eq!((cavities, orbits, teeth), (6, 2, [22, 22]));
     }
 }
 

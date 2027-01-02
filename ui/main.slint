@@ -664,7 +664,7 @@ export component AppWindow inherits Window {
     in property <[string]> anatomy-animations;
     in-out property <int> anatomy-animation: 0;
     in property <bool> anatomy-playing;
-    in property <float> anatomy-time;
+    in-out property <float> anatomy-time;
     in property <float> anatomy-duration;
     in property <string> anatomy-time-label;
     in property <[string]> anatomy-bones;
@@ -1979,12 +1979,8 @@ export component AppWindow inherits Window {
                                 minimum: 0;
                                 maximum: max(0.01, root.anatomy-duration);
                                 step: 0.01;
-                                value: root.anatomy-time;
-                                changed(v) => {
-                                    if abs(v - root.anatomy-time) > 0.005 {
-                                        root.anatomy-set-time(v);
-                                    }
-                                }
+                                value <=> root.anatomy-time;
+                                changed(v) => { root.anatomy-set-time(v); }
                             }
                             if root.anatomy-animations.length > 0 : HorizontalLayout {
                                 height: 34px; spacing: 5px;
