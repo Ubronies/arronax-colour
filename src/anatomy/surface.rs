@@ -42,8 +42,7 @@ pub(super) struct HeadMesh {
     vertices: Vec<(usize, Vec3)>,
     normals: Vec<Vec3>,
     faces: Vec<[usize; 3]>,
-    /// Цвет каждой грани: кость, тёмные глазницы/ноздри у дракона и виверны.
-    pub(super) colors: Vec<[f32; 3]>,
+    pub(super) materials: Vec<Material>,
 }
 
 impl Head {
@@ -53,8 +52,8 @@ impl Head {
                 .ok_or_else(|| anyhow::anyhow!("нет кости {id}"))
         };
         let skull = index("skull")?;
-        type HeadParts = (Vec<[f32; 3]>, Vec<[usize; 3]>, Vec<[f32; 3]>, Vec<usize>);
-        let (points, faces, colors, owners): HeadParts =
+        type HeadParts = (Vec<[f32; 3]>, Vec<[usize; 3]>, Vec<Material>, Vec<usize>);
+        let (points, faces, materials, owners): HeadParts =
             if matches!(self.model.as_str(), "dragon" | "wyvern") {
                 let built = build_fantasy_head(&self.model);
                 let owners = built
@@ -63,7 +62,7 @@ impl Head {
                     .map(|&jaw| if jaw { index("jaw") } else { Ok(skull) })
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let points = built.points.into_iter().map(|p| [p.0, p.1, p.2]).collect();
-                (points, built.faces, built.colors, owners)
+                (points, built.faces, built.materials, owners)
             } else {
                 // Области привязки относятся к конкретным OBJ из поставки x6ud.
                 let count = match self.model.as_str() {
@@ -109,8 +108,8 @@ impl Head {
                         }
                     }
                 }
-                let colors = vec![IVORY; faces.len()];
-                (points, faces, colors, owners)
+                let materials = vec![Material::Solid(IVORY); faces.len()];
+                (points, faces, materials, owners)
             };
         let rest = world_transforms(rig, &Pose::default());
         let basis = xf_mul(rest[skull], rot_x(self.tilt - 90.), self.center.into());
@@ -137,7 +136,7 @@ impl Head {
             vertices,
             normals,
             faces,
-            colors,
+            materials,
         })
     }
 }
@@ -148,7 +147,24 @@ struct FantasyHead {
     points: Vec<Vec3>,
     jaw: Vec<bool>,
     faces: Vec<[usize; 3]>,
-    colors: Vec<[f32; 3]>,
+    materials: Vec<Material>,
+}
+
+// Полушаг Catmull–Rom сохраняет заданные сечения в местах крепления.
+fn smooth_sections<const N: usize>(rows: &[[f32; N]]) -> Vec<[f32; N]> {
+    let mut out = Vec::with_capacity(rows.len() * 2 - 1);
+    for (i, pair) in rows.windows(2).enumerate() {
+        let a = rows[i.saturating_sub(1)];
+        let b = pair[0];
+        let c = pair[1];
+        let d = rows[(i + 2).min(rows.len() - 1)];
+        out.push(b);
+        out.push(std::array::from_fn(|j| {
+            (b[j] + c[j]) * 0.5 + (b[j] - a[j] + c[j] - d[j]) * 0.0625
+        }));
+    }
+    out.push(rows[rows.len() - 1]);
+    out
 }
 
 impl FantasyHead {
@@ -156,30 +172,34 @@ impl FantasyHead {
         let Some(sides) = rings.first().map(Vec::len) else {
             return;
         };
-        let base = self.points.len();
-        for ring in rings {
-            for &p in ring {
-                self.points.push(p);
-                self.jaw.push(jaw);
-            }
-        }
-        for r in 0..rings.len().saturating_sub(1) {
-            for j in 0..sides {
-                let k = (j + 1) % sides;
-                let a = base + r * sides + j;
-                let b = base + r * sides + k;
-                let c = base + (r + 1) * sides + j;
-                let d = base + (r + 1) * sides + k;
-                if rings[r][j].sub(rings[r][k]).len() > 1e-7 {
-                    self.faces.push([a, c, b]);
-                    self.colors.push(color);
+        let mut prev = 0;
+        let mut prev_pole = false;
+        for (i, ring) in rings.iter().enumerate() {
+            // Один индекс на полюсе даёт общую нормаль всем сходящимся граням.
+            let pole = ring[0].sub(ring[sides / 2]).len() < 1e-7;
+            let base = self.points.len();
+            self.points
+                .extend_from_slice(if pole { &ring[..1] } else { ring });
+            self.jaw.resize(self.points.len(), jaw);
+            if i > 0 {
+                for j in 0..sides {
+                    let k = (j + 1) % sides;
+                    let a = prev + if prev_pole { 0 } else { j };
+                    let c = base + if pole { 0 } else { j };
+                    if !prev_pole {
+                        self.faces.push([a, c, prev + k]);
+                    }
+                    if !pole {
+                        self.faces
+                            .push([if prev_pole { prev } else { prev + k }, c, base + k]);
+                    }
                 }
-                if rings[r + 1][j].sub(rings[r + 1][k]).len() > 1e-7 {
-                    self.faces.push([b, c, d]);
-                    self.colors.push(color);
-                }
             }
+            prev = base;
+            prev_pole = pole;
         }
+        self.materials
+            .resize(self.faces.len(), Material::Solid(color));
     }
 
     fn ellipsoid(
@@ -213,9 +233,10 @@ impl FantasyHead {
         color: [f32; 3],
         jaw: bool,
     ) {
-        let rings: Vec<Vec<Vec3>> = sections
-            .iter()
-            .map(|&(z, cy, rx, ry)| {
+        let rows: Vec<_> = sections.iter().map(|&(z, y, w, h)| [z, y, w, h]).collect();
+        let rings: Vec<Vec<Vec3>> = smooth_sections(&rows)
+            .into_iter()
+            .map(|[z, cy, rx, ry]| {
                 (0..sides)
                     .map(|j| {
                         let a = std::f32::consts::TAU * j as f32 / sides as f32;
@@ -364,19 +385,23 @@ impl FantasyHead {
                     .collect()
             })
             .collect();
-        let start = self.colors.len();
+        let first = self.points.len();
+        let start = self.faces.len();
         self.add_grid(&rings, IVORY, false);
-        for (i, band) in self.colors[start..].chunks_mut(80).enumerate() {
-            band.fill(IVORY.map(|v| v * profile[i + 1].2));
+        for (face, material) in self.faces[start..].iter().zip(&mut self.materials[start..]) {
+            let shade = face.map(|i| profile[(i - first) / rings[0].len()].2);
+            if shade != [1.; 3] {
+                *material = Material::Cavity(shade);
+            }
         }
     }
 
     // Продольные сечения парных костей. Высота верхнего и нижнего краёв
     // независима от ширины, наружная стенка уплощена у мест крепления мышц.
     fn plate(&mut self, side: f32, sections: &[[f32; 5]], jaw: bool) {
-        let rings: Vec<Vec<_>> = sections
-            .iter()
-            .map(|&[z, x, lo, hi, w]| {
+        let rings: Vec<Vec<_>> = smooth_sections(sections)
+            .into_iter()
+            .map(|[z, x, lo, hi, w]| {
                 (0..16)
                     .map(|i| {
                         let (s, c) = (std::f32::consts::TAU * i as f32 / 16.).sin_cos();
@@ -400,7 +425,7 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
         points: Vec::new(),
         jaw: Vec::new(),
         faces: Vec::new(),
-        colors: Vec::new(),
+        materials: Vec::new(),
     };
     let (width, reach) = if wyvern { (0.83, 1.08) } else { (1.08, 0.94) };
     // Узкая мозговая капсула между височными ямками, основание черепа,
@@ -423,12 +448,12 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
         (0.38, 0.212, 0., 0.),
     ]
     .map(|(z, y, w, r)| (z, y, w * width, r));
-    h.loft_z(&vault, 24, IVORY, false);
+    h.loft_z(&vault, 32, IVORY, false);
     h.ellipsoid(
         Vec3(0., -0.048, -0.875),
         Vec3(0.119 * width, 0.095, 0.096),
-        16,
-        10,
+        24,
+        14,
         IVORY,
         false,
     );
@@ -687,8 +712,8 @@ fn build_fantasy_head(kind: &str) -> FantasyHead {
         h.ellipsoid(
             Vec3(0.298 * x, -0.155, hinge),
             Vec3(0.075 * width, 0.062, 0.068),
-            14,
-            8,
+            20,
+            12,
             IVORY,
             true,
         );
@@ -888,6 +913,18 @@ const REDS: [[f32; 3]; 4] = [
     [0.77, 0.23, 0.2],
 ];
 
+pub(super) fn is_spur(b: &Bone) -> bool {
+    b.id.contains("Spur.") || b.id.starts_with("spur.")
+}
+
+pub(super) fn is_pelvis(b: &Bone) -> bool {
+    matches!(b.shape, Shape::Ilium | Shape::Ischium)
+        || b.id.starts_with("pubis.")
+        || b.id.starts_with("archPelvis.")
+        || b.id.starts_with("ramus.")
+        || b.id == "symphysis"
+}
+
 struct Surface<'a> {
     tris: &'a mut Vec<Tri>,
     bone: usize,
@@ -910,11 +947,11 @@ impl Surface<'_> {
         bindings: &[(usize, Vec3)],
     ) {
         let axis = mat_vec(xf.r, Vec3(1., 0., 0.));
-        let mut circle = [(0., 0.); 16];
+        let mut circle = [(0., 0.); 24];
         for (j, p) in circle[..sides].iter_mut().enumerate() {
             *p = (std::f32::consts::TAU * j as f32 / sides as f32).sin_cos();
         }
-        let mut prev = [(Vec3::default(), Vec3::default()); 16];
+        let mut prev = [(Vec3::default(), Vec3::default()); 24];
         let mut ring = prev;
         for (i, &(p, w, h)) in sections.iter().enumerate() {
             let (owner, axis) = bindings.get(i).copied().unwrap_or((self.bone, axis));
@@ -957,9 +994,12 @@ impl Surface<'_> {
                         self.tris.push(Tri {
                             p: face.map(|v| v.0),
                             n: face.map(|v| v.1),
-                            c: color,
+                            material: if muscle && self.color != TENDON {
+                                Material::Muscle { color, uv }
+                            } else {
+                                Material::Solid(color)
+                            },
                             bone: owner,
-                            fibers: (muscle && self.color != TENDON).then_some(uv),
                         });
                     }
                 }
@@ -984,7 +1024,7 @@ impl Surface<'_> {
                     row
                 };
                 let across = contour[(j + 1) % N].sub(contour[(j + N - 1) % N]);
-                (row[j], along.cross(across).norm())
+                (row[j], along.cross(across.norm()).norm())
             });
             // Схлопнутое кольцо образует одну вершину. Разные нормали
             // в ней давали тёмный клин на дне впадины.
@@ -996,20 +1036,26 @@ impl Surface<'_> {
                 ring.fill((row[0], normal));
             }
             if i > 0 {
+                let a = shades.get(i - 1).copied().unwrap_or(1.);
+                let b = shades.get(i).copied().unwrap_or(1.);
                 for j in 0..N {
                     let k = (j + 1) % N;
-                    for face in [[prev[j], ring[j], ring[k]], [prev[j], ring[k], prev[k]]] {
+                    for (face, shade) in [
+                        ([prev[j], ring[j], ring[k]], [a, b, b]),
+                        ([prev[j], ring[k], prev[k]], [a, b, a]),
+                    ] {
                         if face[0].0 == face[2].0 || face[1].0 == face[2].0 {
                             continue;
                         }
                         self.tris.push(Tri {
                             p: face.map(|v| v.0),
                             n: face.map(|v| v.1),
-                            c: self
-                                .color
-                                .map(|v| v * shades.get(i - 1).copied().unwrap_or(1.)),
+                            material: if shade == [1.; 3] {
+                                Material::Solid(self.color)
+                            } else {
+                                Material::Cavity(shade)
+                            },
                             bone: self.bone,
-                            fibers: None,
                         });
                     }
                 }
@@ -1071,56 +1117,61 @@ impl Surface<'_> {
                 [-0.80, -0.30, 0.48, 0.03, 0.03],
             ]
         };
-        let wing = sections.map(|[x, y, z, w, t]| {
-            let f = ((z - 1.25_f32) * 0.88).clamp(0., 1.);
-            std::array::from_fn::<_, 24, _>(|j| {
-                let (s, c) = (std::f32::consts::TAU * j as f32 / 24.).sin_cos();
-                let a = w * s;
-                let lip = f * a * a;
-                let crest =
-                    (1. - ((y.abs() - if winged { 2.68 } else { 3.27 }) / 0.36).powi(2)).max(0.);
-                let tilt = if winged { -0.85 } else { 0.72 };
-                let y = y * (1. + (reach - 1.) * f) + a * tilt * (1. - 0.65 * f);
-                let z = z + a * (0.66 + f * (breadth - 0.66));
-                let x = x + c * (t + 0.067 * crest * w) + lip * 0.42 - a * flare * f;
-                // Шейка примыкает к внешней стенке чаши.
-                let floor = 1.08 - y * y - z * z;
-                point(if floor > 0. { x.min(-floor.sqrt()) } else { x }, y, z)
+        let wing: Vec<_> = smooth_sections(&sections)
+            .into_iter()
+            .map(|[x, y, z, w, t]| {
+                let f = ((z - 1.25_f32) * 0.88).clamp(0., 1.);
+                std::array::from_fn::<_, 24, _>(|j| {
+                    let (s, c) = (std::f32::consts::TAU * j as f32 / 24.).sin_cos();
+                    let a = w * s;
+                    let lip = f * a * a;
+                    let crest = (1.
+                        - ((y.abs() - if winged { 2.68 } else { 3.27 }) / 0.36).powi(2))
+                    .max(0.);
+                    let tilt = if winged { -0.85 } else { 0.72 };
+                    let y = y * (1. + (reach - 1.) * f) + a * tilt * (1. - 0.65 * f);
+                    let z = z + a * (0.66 + f * (breadth - 0.66));
+                    let x = x + c * (t + 0.067 * crest * w) + lip * 0.42 - a * flare * f;
+                    // Шейка примыкает к внешней стенке чаши.
+                    let floor = 1.08 - y * y - z * z;
+                    point(if floor > 0. { x.min(-floor.sqrt()) } else { x }, y, z)
+                })
             })
-        });
+            .collect();
         self.rings(&wing, &[]);
         // Полулунная поверхность приподнята дорсально и имеет вырезку
         // снизу. Внутренний радиус больше радиуса головки бедра.
-        let cup = [
-            (-1.18, 0.0_f32),
-            (-1.11, 0.49),
-            (-0.88, 0.82),
-            (-0.54, 1.05),
-            (-0.26, 1.13),
-            (-0.09, 1.08),
-            (-0.03, 0.98),
-            (-0.10, 0.89),
-            (-0.31, 0.83),
-            (-0.55, 0.68),
-            (-0.74, 0.46),
-            (-0.84, 0.26),
-            (-0.88, 0.),
-        ]
-        .map(|(x, w)| {
-            std::array::from_fn::<_, 32, _>(|j| {
-                let (s, c) = (std::f32::consts::TAU * j as f32 / 32.).sin_cos();
-                let notch = (-s * 0.95 + c * 0.31).max(0.).powi(16) * w.min(1.);
-                point(
-                    x + w * (0.12 * s - 0.47 * notch),
-                    w * c,
-                    w * s * (1. - 0.17 * notch),
-                )
+        let profile = smooth_sections(&[
+            [-1.18, 0., 1.],
+            [-1.11, 0.49, 1.],
+            [-0.88, 0.82, 1.],
+            [-0.54, 1.05, 1.],
+            [-0.26, 1.13, 1.],
+            [-0.09, 1.08, 1.],
+            [-0.03, 0.98, 1.],
+            [-0.10, 0.89, 1.],
+            [-0.31, 0.83, 0.93],
+            [-0.55, 0.68, 0.86],
+            [-0.74, 0.46, 0.77],
+            [-0.84, 0.26, 0.68],
+            [-0.88, 0., 0.61],
+        ]);
+        let cup: Vec<_> = profile
+            .iter()
+            .map(|&[x, w, _]| {
+                std::array::from_fn::<_, 40, _>(|j| {
+                    let (s, c) = (std::f32::consts::TAU * j as f32 / 40.).sin_cos();
+                    let notch = (-s * 0.95 + c * 0.31).max(0.).powi(16) * w.min(1.);
+                    point(
+                        x + w * (0.12 * s - 0.47 * notch),
+                        w * c,
+                        w * s * (1. - 0.17 * notch),
+                    )
+                })
             })
-        });
-        self.rings(
-            &cup,
-            &[1., 1., 1., 1., 1., 1., 1., 0.93, 0.86, 0.77, 0.68, 0.61],
-        );
+            .collect();
+        let shades: Vec<_> = profile.iter().map(|row| row[2].min(1.)).collect();
+        self.rings(&cup, &shades);
     }
 
     fn bone(&mut self, xf: Xf, bone: &Bone, insertion: Option<Vec3>, kind: &str) {
@@ -1150,7 +1201,7 @@ impl Surface<'_> {
                     return (Vec3(0., -0.24 * r, 0.), 0.74 * r, 0.82 * r);
                 }
                 let t = (i - 2) as f32 / 28.;
-                let ridge = if i < 20 && i % 3 == 1 { 0.095 } else { 0. };
+                let ridge = if i < 20 && i % 3 == 1 { 0.055 } else { 0. };
                 let w = r * (1. - t).powf(0.74) * (1.13 + ridge);
                 (
                     Vec3(0., l * t, -r * 2.1 * t * (1. - t)),
@@ -1158,7 +1209,7 @@ impl Surface<'_> {
                     w * (1.12 - t * 0.2),
                 )
             });
-            self.sweep(xf, &sections, 16, false);
+            self.sweep(xf, &sections, 24, false);
             return;
         }
         if bone.curve.is_some() || insertion.is_some() {
@@ -1241,8 +1292,8 @@ impl Surface<'_> {
             Ischium => &[
                 [-0.035, 0., 0., 0.],
                 [0., 0.52, 0.97, 0.],
-                [0.09, 0.76, 1.44, 0.15],
-                [0.22, 0.63, 1.47, 0.42],
+                [0.09, 0.76, 1.35, 0.15],
+                [0.22, 0.63, 1.38, 0.29],
                 [0.39, 0.48, 0.93, 0.15],
                 [0.59, 0.57, 0.79, -0.08],
                 [0.78, 0.94, 0.83, -0.19],
@@ -1254,11 +1305,13 @@ impl Surface<'_> {
             ],
             _ if bone.id == "symphysis" => &[
                 [-0.09, 0., 0., 0.],
-                [0., 1.43, 0.71, 0.],
+                [-0.015, 1.13, 0.62, 0.],
+                [0.065, 1.42, 0.72, 0.],
                 [0.17, 1.31, 0.62, 0.],
                 [0.45, 0.74, 0.49, -0.16],
                 [0.77, 0.97, 0.51, -0.1],
-                [0.98, 1.55, 0.66, 0.],
+                [0.92, 1.43, 0.69, 0.],
+                [1.01, 1.21, 0.61, 0.],
                 [1.07, 0., 0., 0.],
             ],
             _ if bone.id.starts_with("pubis.")
@@ -1271,9 +1324,10 @@ impl Surface<'_> {
                     [0.17, 1.14, 0.71, -0.14],
                     [0.38, 0.86, 0.56, -0.33],
                     [0.57, 0.83, 0.54, -0.35],
-                    [0.79, 1.06, 0.59, -0.18],
-                    [0.94, 1.28, 0.65, 0.],
-                    [1.04, 0., 0., 0.],
+                    [0.76, 0.92, 0.55, -0.18],
+                    [0.89, 1.04, 0.58, -0.05],
+                    [0.98, 0.86, 0.52, 0.],
+                    [1.06, 0., 0., 0.],
                 ]
             }
             Short => &[
@@ -1389,29 +1443,35 @@ impl Surface<'_> {
                 [1.05, 0., 0., 0.],
             ],
         };
-        let mut sections = [(Vec3::default(), 0., 0.); 12];
-        for (out, &[t, w, h, d]) in sections.iter_mut().zip(profile) {
-            *out = (Vec3(0., t * l, d * r), w.max(0.005) * r, h.max(0.005) * r);
-        }
         let side = if bone.id.ends_with('L') { 1. } else { -1. };
-        if bone.shape == Femur {
-            // Вертел и диафиз латеральнее головки. Шейка сходит к оси колена.
-            for (p, w, h) in sections.iter_mut().take(6) {
-                p.0 = side * r * (1. - p.1 / l / 0.6).max(0.) * 0.85;
-                *w *= 0.84;
-                *h *= 0.84;
+        if bone.shape == Sacrum || is_pelvis(bone) || is_spur(bone) {
+            // На широких концах ветвей наклон поперечного сечения вслед
+            // за изгибом оси заворачивал край внутрь соседнего кольца.
+            let rings: Vec<_> = smooth_sections(profile)
+                .into_iter()
+                .map(|[t, w, h, d]| {
+                    std::array::from_fn::<_, 16, _>(|j| {
+                        let (s, c) = (std::f32::consts::TAU * j as f32 / 16.).sin_cos();
+                        xf_point(xf, Vec3(c * w * r, t * l, (d + s * h) * r))
+                    })
+                })
+                .collect();
+            self.rings(&rings, &[]);
+        } else {
+            let mut sections = [(Vec3::default(), 0., 0.); 12];
+            for (out, &[t, w, h, d]) in sections.iter_mut().zip(profile) {
+                *out = (Vec3(0., t * l, d * r), w.max(0.005) * r, h.max(0.005) * r);
             }
+            if bone.shape == Femur {
+                // Вертел и диафиз латеральнее головки. Шейка сходит к оси колена.
+                for (p, w, h) in sections.iter_mut().take(6) {
+                    p.0 = side * r * (1. - p.1 / l / 0.6).max(0.) * 0.85;
+                    *w *= 0.84;
+                    *h *= 0.84;
+                }
+            }
+            self.sweep(xf, &sections[..profile.len()], 10, false);
         }
-        self.sweep(
-            xf,
-            &sections[..profile.len()],
-            if matches!(bone.shape, Sacrum | Ischium) {
-                16
-            } else {
-                10
-            },
-            false,
-        );
         // Парные мыщелки формируют блок сустава. На бедре снаружи
         // выступает большой вертел, с внутренней стороны — головка.
         if matches!(bone.shape, Humerus | Femur) {
@@ -1485,7 +1545,7 @@ impl Surface<'_> {
                     (0.96, 0.39, 0., 0.),
                 ]
                 .map(|(u, x, a, b)| (Vec3(s * x * r, l * u, 0.08 * r), a * r, b * r));
-                self.sweep(xf, &rail, 10, false);
+                self.sweep(xf, &rail, 16, false);
                 for i in 1..count {
                     let u = (i as f32 + 0.46) / count as f32;
                     let root = xf_mul(xf, rot_z(-90. * s), Vec3(0., l * u, 0.08 * r));
@@ -1500,7 +1560,7 @@ impl Surface<'_> {
                             (Vec3(0., span, 0.), a * 0.26, r * 0.13),
                             (Vec3(0., span + r * 0.12, 0.), 0., 0.),
                         ],
-                        10,
+                        14,
                         false,
                     );
                 }
@@ -1522,7 +1582,7 @@ impl Surface<'_> {
                         (Vec3(0., height, 0.), r * 0.14, l * 0.048),
                         (Vec3(0., height * 1.04, 0.), 0., 0.),
                     ],
-                    7,
+                    12,
                     false,
                 );
             }
@@ -1640,9 +1700,8 @@ pub(super) fn build_mesh(rig: &Rig, world: &[Xf]) -> (Vec<Tri>, usize) {
             tris.push(Tri {
                 p,
                 n: face.map(|i| points[i].1),
-                c: head.colors.get(fi).copied().unwrap_or(IVORY),
+                material: head.materials[fi],
                 bone,
-                fibers: None,
             });
         }
     }
@@ -1766,9 +1825,8 @@ pub(super) fn wing_membrane(
         tris.push(Tri {
             p: [elbow, a, b],
             n: [n; 3],
-            c: [0.59, 0.26, 0.19],
+            material: Material::Solid([0.59, 0.26, 0.19]),
             bone: if j < 5 { arm } else { wrist },
-            fibers: None,
         });
     }
     for finger in (2..=5).rev() {
@@ -1819,9 +1877,8 @@ pub(super) fn wing_membrane(
                     tris.push(Tri {
                         p: face.map(|v| v.0),
                         n: face.map(|v| v.1),
-                        c: [0.59, 0.26, 0.19],
+                        material: Material::Solid([0.59, 0.26, 0.19]),
                         bone,
-                        fibers: None,
                     });
                 }
             }
@@ -1868,10 +1925,10 @@ fn weight_bearing_surfaces_clear_the_ground() {
                 } else {
                     &tris[split..]
                 };
-                for surface in layer.chunk_by(|a, b| a.bone == b.bone && a.c == b.c) {
+                for surface in layer.chunk_by(|a, b| a.bone == b.bone && a.material == b.material) {
                     let t = &surface[0];
                     let bone = &rig.bones[t.bone];
-                    if bone.shape != Shape::Hoof && t.c != PAD {
+                    if bone.shape != Shape::Hoof && t.material != Material::Solid(PAD) {
                         continue;
                     }
                     checked[t.bone] += 1;
@@ -2118,15 +2175,15 @@ fn fantasy_orbits_are_recessed_and_teeth_are_bound_to_each_jaw() {
         let mut teeth = [0, 0];
         let mut first = 0;
         for strip in h
-            .colors
-            .chunk_by(|a, b| (*a == IVORY) == (*b == IVORY) && (*a == TOOTH) == (*b == TOOTH))
+            .materials
+            .chunk_by(|a, b| a == b || matches!((a, b), (Material::Cavity(_), Material::Cavity(_))))
         {
             let faces = &h.faces[first..first + strip.len()];
             first += strip.len();
-            if strip[0] == IVORY {
+            if strip[0] == Material::Solid(IVORY) {
                 continue;
             }
-            if strip[0] == TOOTH {
+            if strip[0] == Material::Solid(TOOTH) {
                 for tooth in faces.chunk_by(|a, b| h.jaw[a[0]] == h.jaw[b[0]]) {
                     let owner = h.jaw[tooth[0][0]];
                     assert!(tooth.iter().flatten().all(|&j| h.jaw[j] == owner));
@@ -2136,7 +2193,11 @@ fn fantasy_orbits_are_recessed_and_teeth_are_bound_to_each_jaw() {
             }
             cavities += 1;
             assert!(faces.iter().flatten().all(|&j| !h.jaw[j]));
-            assert!(strip[0][0] > 0.75 && strip.last().unwrap()[0] < 0.25);
+            assert!(matches!(strip[0], Material::Cavity([1., _, _])));
+            assert!(matches!(
+                strip.last(),
+                Some(Material::Cavity([_, 0.25, 0.25]))
+            ));
             let throat = &faces[faces.len() - 80..];
             let floor = throat
                 .iter()

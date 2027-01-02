@@ -1,4 +1,5 @@
 use super::*;
+use surface::{is_pelvis, is_spur};
 
 fn models() -> Vec<Rig> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anatomy");
@@ -356,18 +357,6 @@ impl Bounds {
     }
 }
 
-pub(super) fn is_spur(b: &Bone) -> bool {
-    b.id.contains("Spur.") || b.id.starts_with("spur.")
-}
-
-pub(super) fn is_pelvis(b: &Bone) -> bool {
-    matches!(b.shape, Shape::Ilium | Shape::Ischium)
-        || b.id.starts_with("pubis.")
-        || b.id.starts_with("archPelvis.")
-        || b.id.starts_with("ramus.")
-        || b.id == "symphysis"
-}
-
 #[test]
 fn thorax_wings_and_pelvis_clear_unrelated_bones() {
     for mut rig in models() {
@@ -642,7 +631,7 @@ fn acetabulum_leaves_room_for_the_entire_femoral_head() {
             let lining: Vec<_> = pelvis
                 .iter()
                 .copied()
-                .filter(|t| t.bone == il && t.c != surface::IVORY)
+                .filter(|t| t.bone == il && matches!(t.material, Material::Cavity(_)))
                 .collect();
             assert!(!lining.is_empty());
             for other in [at("ischium."), at("pubis.")] {
@@ -757,6 +746,103 @@ fn contacts(a: &[&Tri], b: &[&Tri]) -> Vec<Vec3> {
 }
 
 #[test]
+fn cavity_shading_is_continuous_across_shared_vertices() {
+    for rig in models().iter().filter(|r| r.id != "snake") {
+        let (mesh, split) = build_mesh(rig, &world_transforms(rig, &Pose::default()));
+        let mut seen = std::collections::HashMap::new();
+        let mut surfaces = std::collections::HashSet::new();
+        for t in &mesh[..split] {
+            let Material::Cavity(shade) = t.material else {
+                continue;
+            };
+            assert!(shade[0] != shade[1] || shade[1] != shade[2]);
+            surfaces.insert(t.bone);
+            for (Vec3(x, y, z), value) in t.p.into_iter().zip(shade) {
+                let key = [x, y, z].map(f32::to_bits);
+                assert_eq!(*seen.entry(key).or_insert(value), value, "{}", rig.id);
+            }
+        }
+        assert_eq!(
+            surfaces.len(),
+            if rig.patagium { 3 } else { 2 },
+            "{}",
+            rig.id
+        );
+    }
+}
+
+#[test]
+fn fantasy_cheek_and_temporal_muscles_reach_both_bones() {
+    for mut rig in models().into_iter().filter(|r| r.patagium) {
+        rig.patagium = false;
+        rig.muscles
+            .retain(|m| m.bone == "skull" && m.sections.last().is_some_and(|s| s.0 == "jaw"));
+        assert_eq!(rig.muscles.len(), 4);
+        let jaw = rig.bone_index("jaw").unwrap();
+        let skull = rig.bone_index("skull").unwrap();
+        for angle in [0., 1.5, 3.] {
+            let mut pose = Pose::for_rig(&rig);
+            pose.rotations[jaw][0] = angle;
+            let (mesh, split) = build_mesh(&rig, &world_transforms(&rig, &pose));
+            for bone in [skull, jaw] {
+                let faces: Vec<_> = mesh[..split].iter().filter(|t| t.bone == bone).collect();
+                let mut strips = &mesh[split..];
+                for m in &rig.muscles {
+                    let (part, rest) = strips.split_at((m.sections.len() - 1) * 32);
+                    let attachment: Vec<_> = part.iter().filter(|t| t.bone == bone).collect();
+                    assert!(
+                        !contacts(&faces, &attachment).is_empty(),
+                        "{} {angle} {} {}",
+                        rig.id,
+                        m.name,
+                        rig.bones[bone].id
+                    );
+                    strips = rest;
+                }
+                assert!(strips.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn lower_jaw_muscles_clear_the_skull_and_dentition() {
+    for mut rig in models().into_iter().filter(|r| r.patagium) {
+        // Изолируем мышцы, целиком привязанные к нижней челюсти.
+        // У жевательной и височной мышц верхнее крепление на самом черепе.
+        rig.muscles.retain(|m| m.bone == "jaw");
+        rig.patagium = false;
+        let jaw = rig.bone_index("jaw").unwrap();
+        let skull = rig.bone_index("skull").unwrap();
+        for angle in [0., 1.5, 3.] {
+            let mut pose = Pose::for_rig(&rig);
+            pose.rotations[jaw][0] = angle;
+            let (mesh, split) = build_mesh(&rig, &world_transforms(&rig, &pose));
+            let forbidden: Vec<_> = mesh[..split]
+                .iter()
+                .filter(|t| {
+                    t.bone == skull
+                        || t.material == Material::Solid(surface::TOOTH)
+                        || rig.bones[t.bone].id.starts_with("fang.")
+                })
+                .collect();
+            let muscles: Vec<_> = mesh[split..].iter().collect();
+            let mandible: Vec<_> = mesh[..split].iter().filter(|t| t.bone == jaw).collect();
+            assert!(
+                !contacts(&mandible, &muscles).is_empty(),
+                "{} {angle}",
+                rig.id
+            );
+            assert!(
+                contacts(&forbidden, &muscles).is_empty(),
+                "{} {angle}",
+                rig.id
+            );
+        }
+    }
+}
+
+#[test]
 fn fantasy_jaws_and_horns_clear_unrelated_surfaces() {
     for rig in models().into_iter().filter(|r| r.patagium) {
         let index = |id: &str| rig.bone_index(id).unwrap();
@@ -784,8 +870,15 @@ fn fantasy_jaws_and_horns_clear_unrelated_surfaces() {
             let walls: Vec<_> = upper
                 .iter()
                 .copied()
-                .filter(|t| t.c != surface::IVORY && t.c != surface::TOOTH)
+                .filter(|t| matches!(t.material, Material::Cavity(_)))
                 .collect();
+            let teeth: Vec<_> = upper
+                .iter()
+                .chain(&lower)
+                .copied()
+                .filter(|t| t.material == Material::Solid(surface::TOOTH))
+                .collect();
+            assert!(contacts(&teeth, &muscles).is_empty(), "{} {angle}", rig.id);
             let intrusion = contacts(&walls, &muscles);
             assert!(
                 intrusion.is_empty(),
@@ -812,11 +905,13 @@ fn fantasy_jaws_and_horns_clear_unrelated_surfaces() {
                     let bone: Vec<_> = part
                         .iter()
                         .copied()
-                        .filter(|t| t.c != surface::TOOTH)
+                        .filter(|t| t.material != Material::Solid(surface::TOOTH))
                         .collect();
                     let mut count = 0;
                     for tooth in mesh[..split]
-                        .split(|t| t.c != surface::TOOTH || t.bone != part[0].bone)
+                        .split(|t| {
+                            t.material != Material::Solid(surface::TOOTH) || t.bone != part[0].bone
+                        })
                         .filter(|s| !s.is_empty())
                     {
                         count += 1;
@@ -833,7 +928,9 @@ fn fantasy_jaws_and_horns_clear_unrelated_surfaces() {
             for id in ["fang.L", "fang.R"] {
                 let fang = parts(index(id));
                 assert!(
-                    !contacts(&upper, &fang).is_empty() && contacts(&lower, &fang).is_empty(),
+                    !contacts(&upper, &fang).is_empty()
+                        && contacts(&lower, &fang).is_empty()
+                        && contacts(&fang, &muscles).is_empty(),
                     "{} {angle} {id}",
                     rig.id
                 );

@@ -394,13 +394,20 @@ impl Xf {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Material {
+    Solid([f32; 3]),
+    // Коэффициент затенения в каждой вершине внутренней стенки.
+    Cavity([f32; 3]),
+    Muscle { color: [f32; 3], uv: [f32; 3] },
+}
+
 #[cfg_attr(test, derive(Clone))]
 struct Tri {
     p: [Vec3; 3],
     n: [Vec3; 3],
-    c: [f32; 3],
+    material: Material,
     bone: usize,
-    fibers: Option<[f32; 3]>,
 }
 
 struct View {
@@ -628,19 +635,31 @@ fn rasterize(
         if max_x < min_x || max_y < min_y {
             continue;
         }
+        let (base, shade) = match tri.material {
+            Material::Cavity(shade) => (surface::IVORY, shade),
+            Material::Solid(c) | Material::Muscle { color: c, .. } => (c, [1.; 3]),
+        };
         let color = if selected == Some(tri.bone) && (index < split || layer == Layer::Muscles) {
             surface::ACCENT
         } else {
-            tri.c
+            base
         };
         let inv_area = 1. / area;
-        let [s0, s1, s2] = tri.n.map(|n| {
+        let gloss = if matches!(tri.material, Material::Muscle { .. }) {
+            0.18
+        } else {
+            0.075
+        };
+        let [s0, s1, s2] = std::array::from_fn(|i| {
+            let n = tri.n[i];
             let dot = n.dot(view.forward);
-            let n = if dot > 0. { n.mul(-1.) } else { n };
-            let gloss = if tri.fibers.is_some() { 0.18 } else { 0.075 };
-            0.34 + 0.64 * (n.dot(light) + 0.12).max(0.)
-                + gloss * n.dot(half_vector).max(0.).powi(22)
-                + 0.16 * (1. - dot.abs()).powi(3)
+            // У силуэта плавно меняем сторону двустороннего освещения.
+            let n = n.mul((-dot * 6.).clamp(-1., 1.));
+            shade[i]
+                * (0.34
+                    + 0.64 * (n.dot(light) + 0.12).max(0.)
+                    + gloss * n.dot(half_vector).max(0.).powi(22)
+                    + 0.16 * (1. - dot.abs()).powi(3))
         });
         for y in min_y.max(0)..=max_y.min(height as i32 - 1) {
             for x in min_x.max(0)..=max_x.min(width as i32 - 1) {
@@ -659,7 +678,7 @@ fn rasterize(
                 }
                 depth[idx] = z;
                 let mut sh = (w0 * s0 + w1 * s1 + w2 * s2) * 255.;
-                if let Some([a, b, c]) = tri.fibers {
+                if let Material::Muscle { uv: [a, b, c], .. } = tri.material {
                     let u = (w0 * a + w1 * b + w2 * c) * std::f32::consts::TAU;
                     sh *= 1. + 0.033 * (u * 3.).sin() + 0.017 * (u * 5.).cos();
                 }
@@ -707,7 +726,7 @@ fn rasterize(
         ] {
             let gap = (depth[i] - depth[j]) * view.scale;
             if (2.5..28.).contains(&gap) {
-                shade -= 0.061;
+                shade -= 0.061 * ((gap - 2.5) / 4.).min(1.) * ((28. - gap) / 8.).min(1.);
             }
         }
         for c in &mut p.0[..3] {
@@ -1019,7 +1038,9 @@ mod tests {
             let rig = rigs.iter().find(|r| r.id == id).unwrap();
             let head = rig.head_mesh.as_ref().unwrap();
             assert!(
-                head.colors.iter().any(|c| c[0] < 0.25),
+                head.materials
+                    .iter()
+                    .any(|m| matches!(m, Material::Cavity(s) if s.contains(&0.25))),
                 "{id}: нет глубины глазниц/ноздрей"
             );
             let check = |pose: &Pose, camera: Camera, layer| {
@@ -1231,7 +1252,7 @@ fn audit_views(rig: &Rig, output: &Path) {
         .filter(|t| {
             let id = rig.bones[t.bone].id.as_str();
             if rig.id == "snake" {
-                return audit::is_spur(&rig.bones[t.bone])
+                return surface::is_spur(&rig.bones[t.bone])
                     || id
                         .trim_start_matches("rib")
                         .trim_start_matches('v')
@@ -1240,7 +1261,7 @@ fn audit_views(rig: &Rig, output: &Path) {
                         .and_then(|n| n.parse::<usize>().ok())
                         .is_some_and(|n| (23..=35).contains(&n));
             }
-            id == "sacrum" || audit::is_pelvis(&rig.bones[t.bone])
+            id == "sacrum" || surface::is_pelvis(&rig.bones[t.bone])
         })
         .cloned()
         .collect();
@@ -1423,6 +1444,12 @@ fn audit_views(rig: &Rig, output: &Path) {
             view.offset = Vec3(size as f32 * 0.5 - p.0, size as f32 * 0.5 - p.1, 0.);
         }
         if rig.patagium && focus == "skull" {
+            if name == "head-side" {
+                rasterize(rig, &tris, split, &view, Layer::Muscles, None, [size; 2])
+                    .image
+                    .save(output.join(format!("{}-head-muscles.png", rig.id)))
+                    .unwrap();
+            }
             let skull: Vec<_> = tris[..split]
                 .iter()
                 .filter(|t| {
@@ -1433,6 +1460,11 @@ fn audit_views(rig: &Rig, output: &Path) {
                 })
                 .cloned()
                 .collect();
+            let (yaw, pitch) = if name == "head" {
+                (45., 18.)
+            } else {
+                (yaw, pitch)
+            };
             let cam = Camera {
                 yaw,
                 pitch,
