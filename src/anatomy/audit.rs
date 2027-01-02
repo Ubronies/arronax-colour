@@ -244,7 +244,8 @@ fn skeleton_surfaces_form_connected_chains() {
                 }
             }
             // Лопатка передней ноги подвешена на мышцах грудной клетки.
-            if b.id.starts_with("scapula.") {
+            // У питона тазовые рудименты тоже удерживаются мышцами.
+            if b.id.starts_with("scapula.") || b.id.starts_with("pelvicSpur.") {
                 let p = w[i].p;
                 assert!(tris[split..]
                     .iter()
@@ -355,7 +356,11 @@ impl Bounds {
     }
 }
 
-fn is_pelvis(b: &Bone) -> bool {
+pub(super) fn is_spur(b: &Bone) -> bool {
+    b.id.contains("Spur.") || b.id.starts_with("spur.")
+}
+
+pub(super) fn is_pelvis(b: &Bone) -> bool {
     matches!(b.shape, Shape::Ilium | Shape::Ischium)
         || b.id.starts_with("pubis.")
         || b.id.starts_with("archPelvis.")
@@ -391,7 +396,10 @@ fn thorax_wings_and_pelvis_clear_unrelated_bones() {
         let mut pairs = Vec::new();
         for (i, b) in rig.bones.iter().enumerate() {
             for (j, a) in rig.bones[..i].iter().enumerate() {
-                if b.parent.as_ref() == Some(&a.id) {
+                if b.parent.as_ref() == Some(&a.id)
+                    && b.shape != Shape::Femur
+                    && !b.id.starts_with("pelvicSpur.")
+                {
                     continue;
                 }
                 let check = |u: &Bone, v: &Bone| {
@@ -422,6 +430,7 @@ fn thorax_wings_and_pelvis_clear_unrelated_bones() {
                                 || v.id.starts_with("hind")
                                 || v.id.starts_with("front")
                                 || (wing(v) && u.id.ends_with(".L") && v.id.ends_with(".R"))))
+                        || (is_spur(u) && axial(v))
                         || (u.id.starts_with("fang.") && v.id == "jaw")
                 };
                 if check(a, b)
@@ -468,7 +477,15 @@ fn thorax_wings_and_pelvis_clear_unrelated_bones() {
                             .find(|&k| rig.bones[k].shape == Shape::Femur)
                     })
                     .flatten();
+                let in_joint = |point: Vec3| {
+                    hip.is_some_and(|k| point.sub(w[k].p).len() <= rig.bones[k].radius * 1.35)
+                };
                 let intersects = faces[i].iter().any(|&(u, p)| {
+                    // Если вся грань в пределах сустава, её пересечения
+                    // с чашей также лежат внутри допустимой сферы.
+                    if p.into_iter().all(in_joint) {
+                        return false;
+                    }
                     faces[j].iter().any(|&(v, q)| {
                         if !u.overlaps(v, gap) {
                             return false;
@@ -476,11 +493,7 @@ fn thorax_wings_and_pelvis_clear_unrelated_bones() {
                         [contact(p, q, gap), contact(q, p, gap)]
                             .into_iter()
                             .flatten()
-                            .any(|point| {
-                                hip.is_none_or(|k| {
-                                    point.sub(w[k].p).len() > rig.bones[k].radius * 1.35
-                                })
-                            })
+                            .any(|point| !in_joint(point))
                     })
                 });
                 assert!(!intersects, "{} {phase} {} {}", rig.id, a.id, b.id);
@@ -497,6 +510,18 @@ fn pelvic_ring_and_hip_pivots_follow_the_sacrum() {
                 .bones
                 .iter()
                 .all(|b| !is_pelvis(b) && !matches!(b.shape, Shape::Sacrum | Shape::Femur)));
+            for side in ["L", "R"] {
+                let id = format!("pelvicSpur.{side}");
+                let spur = rig.bone_index(&id).unwrap();
+                assert_eq!(rig.bones[spur].parent.as_deref(), Some("v28"));
+                assert!(rig
+                    .muscles
+                    .iter()
+                    .any(|m| m.sections.iter().any(|s| s.0 == id)));
+                for prefix in ["iliacSpur", "ischialSpur", "femoralSpur", "spur"] {
+                    assert!(rig.bone_index(&format!("{prefix}.{side}")).is_some());
+                }
+            }
             for n in 1..150 {
                 let b = &rig.bones[rig.bone_index(&format!("v{n}")).unwrap()];
                 assert_eq!(b.parent.as_deref(), Some(format!("v{}", n - 1).as_str()));
@@ -515,12 +540,20 @@ fn pelvic_ring_and_hip_pivots_follow_the_sacrum() {
                 );
                 let tip = |i: usize| xf_point(w[i], Vec3(0., rig.bones[i].length, 0.));
                 for (j, b) in rig.bones.iter().enumerate().filter(|(_, b)| is_pelvis(b)) {
+                    let relative = |world: &[Xf]| mat_mul(transpose(world[sacrum].r), world[j].r);
+                    let rotation = relative(&w);
+                    let neutral = relative(&rest);
                     assert!(
                         w[sacrum]
                             .local(w[j].p)
                             .sub(rest[sacrum].local(rest[j].p))
                             .len()
-                            < 1e-5,
+                            < 1e-5
+                            && rotation
+                                .iter()
+                                .flatten()
+                                .zip(neutral.iter().flatten())
+                                .all(|(a, b)| (a - b).abs() < 1e-5),
                         "{} {}",
                         rig.id,
                         b.id
@@ -563,6 +596,266 @@ fn pelvic_ring_and_hip_pivots_follow_the_sacrum() {
     }
 }
 
+#[test]
+fn acetabulum_leaves_room_for_the_entire_femoral_head() {
+    for rig in models().into_iter().filter(|r| r.id != "snake") {
+        let w = world_transforms(&rig, &Pose::default());
+        let (mesh, split) = build_mesh(&rig, &w);
+        let pelvis: Vec<_> = mesh[..split]
+            .iter()
+            .filter(|t| is_pelvis(&rig.bones[t.bone]))
+            .collect();
+        for side in ["L", "R"] {
+            let at = |prefix: &str| rig.bone_index(&format!("{prefix}{side}")).unwrap();
+            let leg = at(if rig.patagium { "hind0." } else { "femur.H" });
+            let hip = w[leg].p;
+            let sphere = rig.bones[leg].radius * 0.8;
+            // Проверяем ближайшую точку каждой грани, включая её рёбра.
+            for t in &pelvis {
+                let [a, b, c] = t.p.map(|p| p.sub(hip));
+                let normal = b.sub(a).cross(c.sub(a));
+                let mut inside = normal.dot(normal) > 0.;
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let edge = v.sub(u);
+                    inside &= u.cross(v).dot(normal) >= 0.;
+                    let scale =
+                        (-u.dot(edge) / edge.dot(edge).max(f32::EPSILON.powi(2))).clamp(0., 1.);
+                    assert!(
+                        u.add(edge.mul(scale)).len() > sphere,
+                        "{} {}",
+                        rig.id,
+                        rig.bones[t.bone].id
+                    );
+                }
+                if inside {
+                    assert!(
+                        a.dot(normal).abs() > sphere * normal.len(),
+                        "{} {}",
+                        rig.id,
+                        rig.bones[t.bone].id
+                    );
+                }
+            }
+            // У вырезки чаша глубже сферы. Ветви могут касаться внешней
+            // стенки, но не должны выходить на затенённую суставную поверхность.
+            let il = at("ilium.");
+            let lining: Vec<_> = pelvis
+                .iter()
+                .copied()
+                .filter(|t| t.bone == il && t.c != surface::IVORY)
+                .collect();
+            assert!(!lining.is_empty());
+            for other in [at("ischium."), at("pubis.")] {
+                let branch: Vec<_> = pelvis.iter().copied().filter(|t| t.bone == other).collect();
+                assert!(
+                    contacts(&lining, &branch).is_empty(),
+                    "{} {}",
+                    rig.id,
+                    rig.bones[other].id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pelvic_branches_join_around_an_open_obturator_foramen() {
+    for rig in models().into_iter().filter(|r| r.id != "snake") {
+        let w = world_transforms(&rig, &Pose::default());
+        let (mesh, split) = build_mesh(&rig, &w);
+        let pelvis: Vec<_> = mesh[..split]
+            .iter()
+            .filter(|t| is_pelvis(&rig.bones[t.bone]))
+            .collect();
+        let sacrum = w[rig.bone_index("sacrum").unwrap()];
+        for side in ["L", "R"] {
+            let at = |prefix: &str| rig.bone_index(&format!("{prefix}{side}")).unwrap();
+            let r = rig.bones[at("ilium.")].radius;
+            let faces = |k: usize| {
+                mesh[..split]
+                    .iter()
+                    .filter(|t| t.bone == k)
+                    .collect::<Vec<_>>()
+            };
+            let arc = at(if rig.patagium {
+                "ramus."
+            } else {
+                "archPelvis."
+            });
+            let il = at("ilium.");
+            let ischium = at("ischium.");
+            let pubis = at("pubis.");
+            let joint = rig.bone_index("symphysis").unwrap();
+            for (a, b) in [
+                (il, rig.bone_index("sacrum").unwrap()),
+                (il, ischium),
+                (il, pubis),
+                (ischium, arc),
+                (arc, joint),
+                (pubis, joint),
+            ] {
+                assert!(
+                    !contacts(&faces(a), &faces(b)).is_empty(),
+                    "{} {} {}",
+                    rig.id,
+                    rig.bones[a].id,
+                    rig.bones[b].id
+                );
+            }
+            let mid = |i: usize| xf_point(w[i], Vec3(0., 0.5 * rig.bones[i].length, 0.));
+            let center = mid(pubis).add(mid(arc)).mul(0.5);
+            let across = mat_vec(sacrum.r, Vec3(r * 0.36, 0., 0.));
+            let along = mat_vec(sacrum.r, Vec3(0., r * 0.56, 0.));
+            let height = mat_vec(sacrum.r, Vec3(0., 0., r * 1.15));
+            // Девять лучей через окно между реальными ветвями тазового кольца.
+            for i in -1..=1 {
+                for j in -1..=1 {
+                    let p = center.add(across.mul(i as f32)).add(along.mul(j as f32));
+                    for t in &pelvis {
+                        assert!(
+                            contact(t.p, [p.sub(height), p, p.add(height)], 0.00002).is_none(),
+                            "{} {side} {} {i} {j}",
+                            rig.id,
+                            rig.bones[t.bone].id
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn contacts(a: &[&Tri], b: &[&Tri]) -> Vec<Vec3> {
+    let gap = 0.00002;
+    let bounds = |group: &[&Tri]| Bounds::of(group.iter().flat_map(|t| t.p));
+    let mut hits = Vec::new();
+    let groups: Vec<_> = b.chunks(32).map(|g| (bounds(g), g)).collect();
+    for u in a.chunks(32) {
+        let bb = bounds(u);
+        for &(other, v) in &groups {
+            if !bb.overlaps(other, gap) {
+                continue;
+            }
+            for p in u {
+                let one = Bounds::of(p.p.into_iter());
+                if !one.overlaps(other, gap) {
+                    continue;
+                }
+                for q in v {
+                    if one.overlaps(Bounds::of(q.p.into_iter()), gap) {
+                        if let Some(point) =
+                            contact(p.p, q.p, gap).or_else(|| contact(q.p, p.p, gap))
+                        {
+                            hits.push(point);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn fantasy_jaws_and_horns_clear_unrelated_surfaces() {
+    for rig in models().into_iter().filter(|r| r.patagium) {
+        let index = |id: &str| rig.bone_index(id).unwrap();
+        let jaw = index("jaw");
+        let skull = index("skull");
+        for angle in [0., 1.5, 3.] {
+            let mut pose = Pose::for_rig(&rig);
+            pose.rotations[jaw][0] = angle;
+            let w = world_transforms(&rig, &pose);
+            let (mesh, split) = build_mesh(&rig, &w);
+            let parts = |i: usize| {
+                mesh[..split]
+                    .iter()
+                    .filter(|t| t.bone == i)
+                    .collect::<Vec<_>>()
+            };
+            let upper = parts(skull);
+            let lower = parts(jaw);
+            let muscles: Vec<_> = mesh[split..]
+                .iter()
+                .filter(|t| {
+                    t.bone == jaw || t.bone == skull || rig.bones[t.bone].id.starts_with("neck")
+                })
+                .collect();
+            let walls: Vec<_> = upper
+                .iter()
+                .copied()
+                .filter(|t| t.c != surface::IVORY && t.c != surface::TOOTH)
+                .collect();
+            let intrusion = contacts(&walls, &muscles);
+            assert!(
+                intrusion.is_empty(),
+                "{} {angle} {:?}",
+                rig.id,
+                intrusion.first().map(|&p| w[skull].local(p))
+            );
+            let hits = contacts(&upper, &lower);
+            // Контакт верхней и нижней челюсти допустим у мыщелков.
+            assert!(
+                !hits.is_empty()
+                    && hits.iter().all(|&v| {
+                        let p = w[jaw].local(v);
+                        p.1.hypot(p.2) < 0.044
+                    }),
+                "{} {angle} {:?}",
+                rig.id,
+                hits.iter()
+                    .map(|&v| w[jaw].local(v))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+            );
+            if angle == 0. {
+                for part in [&upper, &lower] {
+                    let bone: Vec<_> = part
+                        .iter()
+                        .copied()
+                        .filter(|t| t.c != surface::TOOTH)
+                        .collect();
+                    let mut count = 0;
+                    for tooth in mesh[..split]
+                        .split(|t| t.c != surface::TOOTH || t.bone != part[0].bone)
+                        .filter(|s| !s.is_empty())
+                    {
+                        count += 1;
+                        assert!(
+                            !contacts(&bone, &tooth.iter().collect::<Vec<_>>()).is_empty(),
+                            "{} {} {count}",
+                            rig.id,
+                            rig.bones[part[0].bone].id
+                        );
+                    }
+                    assert_eq!(count, 22);
+                }
+            }
+            for id in ["fang.L", "fang.R"] {
+                let fang = parts(index(id));
+                assert!(
+                    !contacts(&upper, &fang).is_empty() && contacts(&lower, &fang).is_empty(),
+                    "{} {angle} {id}",
+                    rig.id
+                );
+            }
+            for id in ["horn.L", "horn.R"] {
+                let i = index(id);
+                let horn = parts(i);
+                let base = contacts(&upper, &horn);
+                let muscle = contacts(&horn, &muscles);
+                assert!(
+                    !base.is_empty()
+                        && base
+                            .iter()
+                            .all(|&p| w[i].local(p).1 < 0.30 * rig.bones[i].length),
+                    "{} {id}",
+                    rig.id
+                );
+                assert!(muscle.is_empty(), "{} {angle} {id}", rig.id);
+            }
+        }
+    }
+}
 #[test]
 fn flight_has_a_fast_power_stroke_and_folded_recovery() {
     for rig in models().into_iter().filter(|r| r.patagium) {

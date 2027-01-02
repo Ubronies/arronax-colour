@@ -319,6 +319,9 @@ fn mat_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     }
     out
 }
+fn transpose(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    std::array::from_fn(|i| m.map(|row| row[i]))
+}
 fn mat_vec(m: [[f32; 3]; 3], v: Vec3) -> Vec3 {
     Vec3(
         m[0][0] * v.0 + m[0][1] * v.1 + m[0][2] * v.2,
@@ -1223,27 +1226,39 @@ fn audit_views(rig: &Rig, output: &Path) {
     let world = world_transforms(rig, &Pose::default());
     let (tris, split) = build_mesh(rig, &world);
     // Изолированные проекции без перекрытия хвостом, ногами и крыльями.
-    let pelvis: Vec<_> = tris[..split]
+    let mut pelvis: Vec<_> = tris[..split]
         .iter()
         .filter(|t| {
             let id = rig.bones[t.bone].id.as_str();
             if rig.id == "snake" {
-                return id
-                    .trim_start_matches("rib")
-                    .trim_start_matches('v')
-                    .split('.')
-                    .next()
-                    .and_then(|n| n.parse::<usize>().ok())
-                    .is_some_and(|n| (23..=35).contains(&n));
+                return audit::is_spur(&rig.bones[t.bone])
+                    || id
+                        .trim_start_matches("rib")
+                        .trim_start_matches('v')
+                        .split('.')
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| (23..=35).contains(&n));
             }
-            matches!(
-                id.split('.').next().unwrap(),
-                "sacrum" | "ilium" | "ischium" | "pubis" | "archPelvis" | "ramus" | "symphysis"
-            )
+            id == "sacrum" || audit::is_pelvis(&rig.bones[t.bone])
         })
         .cloned()
         .collect();
-    for (name, yaw, pitch) in [("side", 90., 0.), ("bottom", 0., -90.), ("rear", 180., 0.)] {
+    if rig.id == "snake" {
+        // Хвост изогнут. Смотрим вдоль оси v28 и сохраняем наклон рёбер.
+        let axis = world[rig.bone_index("v28").unwrap()];
+        let basis = mat_mul(rot_x(90.), transpose(axis.r));
+        for t in &mut pelvis {
+            t.p = t.p.map(|p| mat_vec(basis, p.sub(axis.p)));
+            t.n = t.n.map(|n| mat_vec(basis, n));
+        }
+    }
+    for (name, yaw, pitch) in [
+        ("side", 90., 0.),
+        ("top", 0., 90.),
+        ("bottom", 0., -90.),
+        ("rear", 180., 0.),
+    ] {
         let cam = Camera {
             yaw,
             pitch,
@@ -1300,6 +1315,7 @@ fn audit_views(rig: &Rig, output: &Path) {
         ("head-front", 0., 0., "skull"),
         ("head-top", 90., 90., "skull"),
         ("head-palate", 90., -73., "skull"),
+        ("head-bottom", 90., -90., "skull"),
     ];
     if rig.id == "snake" {
         views.extend([
